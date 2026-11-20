@@ -15,6 +15,8 @@ audience: [所有开发者, 日常使用者]
 - **没有全局 flag**：`--server` 以及 `--verbose`、`--json`、`--timeout` 等都由各子命令自己的 `flag.FlagSet` 注册，因此只对注册了它的命令有效（例如 `add` 没有 `--server`，`exec` 没有 `--local`）。
 - `--server`：引用已配置服务器的 ID（通过 `ssh-skill add --id` 指定）。
 - 所有服务器配置和凭证存储在 `~/.ssh-skill/`（可通过 `SSH_SKILL_CONFIG_DIR` 环境变量覆盖）。
+- 每个子命令都支持 `-h` / `--help`：只打印用法并以退出码 `0` 结束，**不读写任何文件、不建立连接**（`vault init --help` 不会初始化）。
+- 未知 flag 或多余的位置参数直接报错退出（退出码非 `0`），不会执行该命令的正文。
 - `exec`、`upload`、`download`、`test` 会写入审计日志；`add`、`remove`、`list`、`vault init` 不写。
 - 所有超时类 flag 在连接前校验，非法值直接报错退出，不会打开连接。
 
@@ -40,6 +42,8 @@ audience: [所有开发者, 日常使用者]
 ```bash
 ssh-skill vault init
 ```
+
+`ssh-skill vault init --help`（或 `-h`）只打印用法并退出，不创建、不改写任何文件。
 
 **行为**：
 - 幂等：vault 已存在时**保留**已有密钥和已有服务器配置，只确保文件和目录存在，不会清空服务器列表。

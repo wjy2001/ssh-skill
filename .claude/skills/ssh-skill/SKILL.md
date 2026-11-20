@@ -18,6 +18,7 @@ in an encrypted vault (`~/.ssh-skill/servers.json.age`).
 3. **Credentials never leave the machine**: All passwords are AES-256-GCM encrypted on disk.
 4. **Audit trail**: `exec`, `upload`, `download`, and `test` each append a JSONL record to `~/.ssh-skill/audit.log` with `action`, `server_id`, `duration_ms`, `error_kind`, `error_message`, and `retry_count`. Config commands (`add`/`remove`/`list`/`vault`) are not audited.
 5. **Host key pinning (TOFU)**: The first connection auto-trusts and pins the host key to `~/.ssh-skill/servers.json.age.known_hosts` (direct and bastion hosts). A later key change is rejected with `host_key_mismatch`; never bypass it without verifying the new fingerprint out of band.
+6. **`--help` is read-only**: every command accepts `-h`/`--help`; it prints usage and exits 0 without touching the vault, the key or the network (`vault init --help` never initializes). An unknown flag or extra argument exits non-zero without running the command.
 
 ## Diagnostic Rules
 
