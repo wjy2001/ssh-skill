@@ -2,35 +2,36 @@
 title: 安全模型
 description: ssh-skill 的安全设计、威胁模型、加密方案和审计机制
 doc_type: explanation
-last_updated: 2026-07-15
+last_updated: 2026-11-20
 audience: [所有开发者, 安全审计者]
 ---
 
 # 安全模型
 
-本文档描述 `ssh-skill` 的安全设计：它防什么、不防什么，以及加密和审计的实现方式。
+本文档描述 `ssh-skill` 的安全设计：它防什么、不防什么，以及加密、主机密钥校验和审计的实现方式。
 
 ## 威胁模型
 
 ### 防御范围
 
-`ssh-skill` 设计用于防御**被动凭证泄露**：
+`ssh-skill` 设计用于防御**被动凭证泄露**和**后续主机身份伪装**：
 
 - 凭证出现在聊天历史、日志文件或环境变量中
 - 配置文件被非授权用户读取
 - AI agent 在执行时无意中暴露凭证
+- 已连接过的主机在后续连接中被中间人冒充（主机密钥被固定后密钥变更立即拒绝）
 
 ### 不防御范围
 
 以下场景超出设计范围：
 
-- **主动 MITM 攻击**：当前实现使用 `ssh.InsecureIgnoreHostKey()`，**不验证远程主机密钥**。攻击者若能拦截网络流量，可冒充目标服务器。计划在后续版本中引入 known_hosts 持久化与首次信任模型。
-- **主动攻击**：攻击者通过 Bash 命令直接读取 vault key 文件（`~/.ssh-skill/.vault-key`）
+- **首次连接时的主动 MITM**：采用 TOFU（trust on first use），第一次连接会自动信任并固定对方公钥。如果第一次连接就被劫持，错误的公钥会被固定下来。这是 TOFU 的固有窗口，需要带外核对指纹（例如与服务端管理员确认）来消除。
+- **主动攻击**：攻击者通过 Bash 命令直接读取 vault key 文件（`~/.ssh-skill/.vault-key`）或改写 `known_hosts` 文件
 - **内存转储**：运行中的进程内存被 dump
 - **内核级攻击**：rootkit、内核模块
 - **物理访问**：攻击者拥有机器的物理访问权
 
-> 如果你需要防御主动攻击或 MITM，应在操作系统层面加固（SELinux、文件完整性监控、主机密钥钉扎），而非依赖应用层加密。当前版本聚焦"被动凭证泄露"和"AI 幻觉连接未授权服务器"两类威胁。
+> 如果你需要更强的主动防御，应在操作系统层面加固（SELinux、文件完整性监控、外部主机密钥钉扎），而非依赖应用层加密。当前版本聚焦"被动凭证泄露""AI 幻觉连接未授权服务器"和"已固定主机的密钥变更"三类威胁。
 
 ## Vault 加密存储
 
@@ -38,13 +39,14 @@ audience: [所有开发者, 安全审计者]
 
 ```
 ~/.ssh-skill/
-├── .vault-key         # 32 字节随机 AES-256 密钥（权限 0600）
-├── servers.json.age   # 加密的服务器配置（AES-256-GCM）
-└── audit.log          # JSONL 审计日志（明文，权限 0600）
+├── .vault-key                    # 32 字节随机 AES-256 密钥（权限 0600）
+├── servers.json.age              # 加密的服务器配置（AES-256-GCM，权限 0600）
+├── servers.json.age.known_hosts  # TOFU 固定的主机公钥（明文，权限 0600）
+└── audit.log                     # JSONL 审计日志（明文，权限 0600）
 ```
 
 - 目录权限：`0700`
-- 密钥文件和配置文件权限：`0600`
+- 密钥文件、配置文件、`known_hosts`、审计日志权限：`0600`
 - 配置文件格式：JSON → AES-256-GCM 加密 → 二进制（`.age` 后缀仅命名约定）
 
 ### 加密方案
@@ -61,7 +63,7 @@ audience: [所有开发者, 安全审计者]
 
 **要点**：
 - Argon2id 作用在**随机 32 字节 vault key** 上，**不是**用户登录口令的 KDF。
-- 审计日志为明文，**不**经 Argon2id / AES 加密。
+- 审计日志与 `known_hosts` 为明文，**不**经 Argon2id / AES 加密。
 - 参数：`time=3, memory=64MB, threads=4`（对应 `vault.go` 中 `argonTime=3, argonMemory=64*1024, argonThreads=4`）。
 
 **密钥生命周期**：
@@ -87,22 +89,50 @@ AI agent 发起: ssh-skill exec --server X --command "rm -rf /"
        找到了                未找到
           │                   │
           ▼                   ▼
-     解密凭证 → SSH 连接   拒绝执行 + 记录审计
+     解密凭证 → SSH 连接   拒绝执行（无审计条目）
 ```
 
 **为什么重要**：防止 AI 幻觉出新主机名并发起连接，也防止 prompt injection 试图让 agent 连接未授权服务器。
 
+## 主机密钥校验
+
+### TOFU 策略
+
+主机密钥校验由 `internal/ssh` 的连接路径统一执行，**直连与跳板机均生效**：
+
+1. **首次连接**：目标主机（以及跳板机）的公钥不在固定文件中 → 自动信任，并把 `knownhosts.Line` 追加到 `<config>/servers.json.age.known_hosts`。
+2. **后续连接**：命中已固定公钥 → 正常建立连接。
+3. **密钥变更或被 revoke**：立即拒绝，返回 `host_key_mismatch`。该错误被分类为不可重试，`--verbose`/`--json` 会显示 `error_kind=host_key_mismatch`，审计记录同样带该 `error_kind`。
+
+具体落点与实现：
+
+| 项 | 值 |
+|----|----|
+| 固定文件路径 | `<vault 文件路径>.known_hosts`，默认 `~/.ssh-skill/servers.json.age.known_hosts` |
+| 文件权限 | `0600`；父目录 `0700`，首次连接时自动创建 |
+| 直连 | 目标主机公钥写入固定文件 |
+| 跳板机 | 跳板机使用同一 host key 回调与同一文件，跳板机条目独立固定 |
+| 并发首次连接 | 无进程锁；每次握手前重新读取固定文件再追加，并发首次连接可能写出重复条目（幂等，不影响校验） |
+| 显式关闭 | 只有 `ServerConfig.KnownHostsPath` 为空时才退化为 `ssh.InsecureIgnoreHostKey()`（仅离线/嵌入式场景，默认 CLI 路径总会派生该路径） |
+
+`KnownHostsPath` 是进程内字段，标注 `json:"-"`，**不会写进 vault**；每次命令由 CLI 依据 vault 路径重新派生，因此移动或重命名 vault 文件会得到一份新的固定文件（等同于重新 TOFU）。
+
+### 服务端重建/换密钥后的处理
+
+服务端重装或轮换主机密钥后，连接会以 `host_key_mismatch` 失败——这是预期行为，不是 bug。确认变更合理后，删除 `known_hosts` 中对应条目（或整个文件）再连接一次即可重新固定。**删除前请先带外核对新指纹**，否则等于放弃 MITM 防护。操作步骤见 [`guides.md#服务端重建密钥后重新固定主机`](./guides.md#服务端重建密钥后重新固定主机)。
+
 ## 审计日志
 
-**当前仅 `exec` 写入审计日志**。`upload` / `download` / `test` / `add` / `remove` / `list` 等命令**不**写 audit。
+**`exec`、`upload`、`download`、`test` 都会写入审计日志**；`add` / `remove` / `list` / `vault init` 不写。
 
-`exec` 成功或失败后，记录追加到 `~/.ssh-skill/audit.log`（JSONL 格式，每行一条记录）。
+审计目录在子命令初始化（`audit.NewLogger`）时创建；`audit.log` 文件本身在**首次写入审计记录**时创建。`exec` / `upload` / `download` / `test` 会为实际发起的操作尽力追加一条记录（写入失败只在 stderr 告警，不改变命令退出码）；`--server` 指向未知 ID 这类在解析服务器阶段就失败的请求不会产生审计条目。
 
 ### 日志条目结构
 
 ```json
 {
-  "timestamp": "2026-07-06T15:30:00Z",
+  "timestamp": "2026-11-20T15:30:00Z",
+  "action": "exec",
   "server_id": "my-server",
   "server_host": "10.0.0.1:22",
   "command": "uptime",
@@ -113,21 +143,36 @@ AI agent 发起: ssh-skill exec --server X --command "rm -rf /"
 }
 ```
 
-字段对应 `go/internal/types/types.go` 中的 `AuditEntry` 结构体。`stdout_len`/`stderr_len` 记录长度而非完整内容，避免审计日志膨胀；如需完整输出，由调用方另行收集。
+成功记录的 `error_kind` / `error_message` / `retry_count` 标注了 `omitempty`，因此零值不会出现在 JSONL 行里；失败记录才带这些字段。
+
+字段对应 `go/internal/types/types.go` 中的 `AuditEntry`：
+
+| 字段 | 说明 |
+|------|------|
+| `action` | `exec` / `upload` / `download` / `test` |
+| `command` | 仅 `exec` 记录 |
+| `path` | 仅 `upload` / `download` 记录（远端路径） |
+| `exit_code` | `exec` 为远程退出码；`test` 成功 0、失败 -1 |
+| `stdout_len` / `stderr_len` | `exec` 输出长度，**不记录内容**，避免日志膨胀 |
+| `duration_ms` | 操作总耗时 |
+| `error_kind` | 失败分类（`network_timeout`、`auth_failed`、`host_key_mismatch`、`config_invalid` 等） |
+| `error_message` | 失败原因文本 |
+| `retry_count` | 已执行的重试次数（`0` 表示初试即成功或未重试） |
 
 **特性**：
 - 追加写入，不覆盖历史记录
 - 明文存储（审计日志不加密，便于 `grep` 和外部工具消费）
-- 并发安全（多个 `ssh-skill exec` 可同时写入）
+- 并发安全（多个 `ssh-skill` 进程可同时写入；进程内由互斥锁串行化）
 - 日志文件无自动轮换或大小限制（可通过外部 logrotate 管理）
 
 ## 凭证处理规则
 
 | 场景 | 行为 |
 |------|------|
-| `ssh-skill add --password <pwd>` | 密码经 vault 加密后存入 `servers.json.age`。`--password` 出现在 **argv** 上，**会**进入 shell 历史与进程列表（`ps`）；工具不阻止该泄露，由用户自行选择交互输入或密钥认证 |
+| `ssh-skill add --password <pwd>` | 密码经 vault 加密后存入 `servers.json.age`。`--password` 出现在 **argv** 上，**会**进入 shell 历史与进程列表（`ps`）；工具不阻止该泄露，由用户自行选择密钥认证或 agent 认证 |
 | `ssh-skill list` | 列：`ID`、`HOST`（`host:port`）、`NAME`、`AUTH` — **不显示密码** |
 | 环境变量 | **不**从环境变量读取密码（防止 `.env` 文件或 CI 变量泄露） |
+| `SSH_AUTH_SOCK` | 仅在 `exec` / `test` / `upload` / `download` 的连接阶段、且认证方式为 `agent` 时读取；`add` 不读取 |
 | 进程内存 | 解密后明文在进程生命周期内存在于内存；**无**显式内存清零（scrub）；进程退出后由 OS 回收，**不**保证「立即释放」 |
 
 ## 安全检查清单
@@ -135,12 +180,14 @@ AI agent 发起: ssh-skill exec --server X --command "rm -rf /"
 - [ ] `~/.ssh-skill/` 权限为 0700
 - [ ] `~/.ssh-skill/.vault-key` 权限为 0600
 - [ ] `~/.ssh-skill/servers.json.age` 权限为 0600
-- [ ] 不在版本控制中提交 `.vault-key` 或 `servers.json.age`
-- [ ] 定期检查 `audit.log` 中是否有异常命令
+- [ ] `~/.ssh-skill/servers.json.age.known_hosts` 权限为 0600，且首次连接后核对过指纹
+- [ ] 不在版本控制中提交 `.vault-key`、`servers.json.age` 或 `known_hosts`
+- [ ] 定期检查 `audit.log` 中是否有异常命令，以及 `error_kind=host_key_mismatch` 记录
 - [ ] 定期备份 `.vault-key`（丢失后无法解密已存储凭证）
 
 ## 相关文档
 
 - [`cli-reference.md`](./cli-reference.md) — 命令参数参考
+- [`guides.md`](./guides.md) — 弱网排障、主机密钥变更处理
 - [`getting-started.md`](./getting-started.md) — 首次初始化 vault
 - 总索引：[`index.md`](./index.md)

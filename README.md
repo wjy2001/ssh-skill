@@ -2,16 +2,18 @@
 
 Secure SSH remote operations for AI agents (Claude Code / Codex).
 
-`ssh-skill` is a single Go binary that provides a secure command channel between AI agents and remote servers. It encrypts credentials locally, validates target servers before execution, and audits `exec` operations for auditability.
+`ssh-skill` is a single Go binary that provides a secure command channel between AI agents and remote servers. It encrypts credentials locally, validates target servers before execution, pins host keys on first use, and audits `exec`, `upload`, `download` and `test` operations.
 
 ## Features
 
 - **Secure credential storage**: AES-256-GCM encrypted vault, auto-generated key
 - **Target validation**: Commands can only target pre-configured servers (prevents AI hallucination)
+- **Host key pinning (TOFU)**: The first connection auto-trusts and pins the host key to `servers.json.age.known_hosts` (direct and bastion); a later key change is rejected instead of silently accepted
 - **Multi-auth support**: Password, SSH key, and SSH agent authentication
-- **Reliable transfer**: Upload/download auto-retry up to 3 times on failure; SFTP concurrent read/write + keepalive heartbeat for slow or NAT'd links
+- **Reliable transfer**: Upload/download retry the whole transfer for up to 3 attempts (initial + 2 retries); SFTP uses 32KB packets and 16 concurrent requests per file, with stall detection and atomic replace plus size verification
+- **Weak-network diagnostics**: `--verbose` stage timings (dial/kex/auth/session), `--json` structured diagnostics, and tunable `--connect-timeout` / `--timeout`
 - **Git Bash compatibility**: The bundled launcher preserves remote POSIX paths in `--remote` and `--command` when it invokes the native Windows binary, while retaining normal conversion for local `--local /c/...` paths.
-- **Audit logging**: Every `exec` is logged to a JSONL audit trail (upload/download/test and config commands are not audited today)
+- **Audit logging**: `exec`, `upload`, `download`, and `test` append JSONL records to `~/.ssh-skill/audit.log` with `action`, `server_id`, `duration_ms`, `error_kind`, `error_message`, and `retry_count`; config commands (`add`/`remove`/`list`/`vault`) are not audited
 - **CLI-first**: Usable with or without AI — `ssh-skill exec` works directly in your terminal
 - **Local only**: All configuration and credentials stored in `~/.ssh-skill/`, never leave your machine
 
@@ -158,6 +160,28 @@ ssh-skill upload --server my-server --local ./app.tar.gz --remote /tmp/app.tar.g
 ssh-skill list
 ```
 
+## Weak-Network Diagnostics
+
+```bash
+# Stage timings on stderr: dial/kex/auth/session/total, retries, error_kind
+ssh-skill test --server my-server --verbose
+
+# One JSON object on stdout for scripts and agents
+ssh-skill exec --server my-server --command "uptime" --json
+
+# Relax the timeouts on a lossy link
+ssh-skill upload --server my-server --local ./big.iso --remote /opt/big.iso \
+  --connect-timeout 60 --timeout 1800
+```
+
+| Flag | Default | Applies to | Notes |
+|------|---------|------------|-------|
+| `--connect-timeout` | 30s | exec / test / upload / download | Dial + handshake per attempt; `0` falls back to 30s |
+| `--timeout` | 30s (exec), 0 (test/transfer) | exec / test / upload / download | exec: whole session (dial + handshake + command); `0` means no total session timeout |
+| `--verbose` / `--json` | off | exec / test / upload / download | Human-readable stage timings vs. one structured JSON document |
+
+SFTP packet size (32KB), per-file concurrency (16) and the 30s stall detector are fixed internal defaults, not flags. The client runs a keepalive watchdog (15s probes, 3 consecutive failures tear the connection down), retries retryable connection failures with exponential backoff (up to 3 attempts, 500ms base, 10s cap, ±25% jitter), and writes transfers to a temporary file that is size-verified and atomically renamed over the destination. Permanent errors and stalls are not retried.
+
 ## Claude Code / Codex Integration
 
 推荐分发方式：
@@ -178,10 +202,10 @@ ssh-skill list
 
 ## Security Model
 
-- **Threat model**: Defends against passive credential leakage (environment variables, chat history, plaintext config files) and AI hallucination attacks (connecting to unauthorized servers). Does **not** defend against MITM (host key verification currently disabled) or active attacks where an attacker reads the vault key file via Bash. See [`docs/security.md`](./docs/security.md) for the full model.
+- **Threat model**: Defends against passive credential leakage (environment variables, chat history, plaintext config files) and AI hallucination attacks (connecting to unauthorized servers). Host keys use TOFU: the first connection auto-trusts and pins the key to `~/.ssh-skill/servers.json.age.known_hosts` (both direct and bastion hosts), and a later key change is rejected with `host_key_mismatch`. A MITM on the very first connection is not prevented (verify the fingerprint out of band), and neither is an active attack where an attacker reads the vault key file via Bash. See [`docs/security.md`](./docs/security.md) for the full model.
 - **Encryption**: AES-256-GCM. A random 32-byte vault key is generated on first run; Argon2id (time=3, memory=64MB, threads=4) stretches that key with a per-encryption salt. This is not an end-user passphrase KDF.
-- **Storage**: All data in `~/.ssh-skill/` with 0600 file permissions.
-- **Audit**: Every `exec` is logged with timestamp, server, command, `exit_code`, stdout/stderr lengths, and duration. Other subcommands (upload/download/test/add/remove/list) are not audited today.
+- **Storage**: All data in `~/.ssh-skill/` with 0600 file permissions, including the vault, audit log, and the TOFU `servers.json.age.known_hosts` file.
+- **Audit**: `exec`, `upload`, `download`, and `test` are logged with `action`, `server_id`, `server_host`, duration, `error_kind`, `error_message`, and `retry_count` (plus `command`/`exit_code` for exec and `path` for transfers). Config commands (`add`/`remove`/`list`/`vault`) are not audited today.
 - **Process exit codes**: `0` means the client completed the session (the remote command may still have returned non-zero — see audit `exit_code`); `1` means a client, connection, or configuration error.
 
 ## Commands
@@ -208,7 +232,7 @@ ssh-skill/
 │       ├── types/                # Shared data types
 │       ├── config/               # Configuration resolution
 │       ├── vault/                # AES-256-GCM encryption + key management
-│       ├── ssh/                  # SSH client (Client wrapper + bastion lifecycle), exec, transfer
+│       ├── ssh/                  # Connection (retry/keepalive/TOFU known_hosts), exec, atomic SFTP transfer
 │       ├── audit/                # JSONL audit logging
 │       └── cli/                  # CLI subcommands
 ├── .claude/skills/ssh-skill/       # Claude Code skill (SKILL.md + checked-in bin/)

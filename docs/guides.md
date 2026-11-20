@@ -2,7 +2,7 @@
 title: 操作指南
 description: ssh-skill 的 Claude Code 集成、部署、CI/CD 和排错指南
 doc_type: how-to
-last_updated: 2026-07-16
+last_updated: 2026-11-20
 audience: [日常使用者, DevOps, 维护者]
 ---
 
@@ -74,7 +74,7 @@ Claude Code 会通过技能 / 受控 Bash 调用 `ssh-skill` CLI；此时由 **C
 1. **审批要求**：审批仅在通过 Claude Code skill / 受控 Bash 调用时由平台策略触发；**裸 `ssh-skill` 二进制本身没有内置审批门**。
 2. **服务器预配置**：不能连接未通过 `ssh-skill add` 添加的服务器。
 3. **凭证不离开本机**：密码等敏感字段经 AES-256-GCM 加密后落盘（详见 [`security.md`](./security.md)）。
-4. **审计追踪**：**当前仅 `exec` 写入** `~/.ssh-skill/audit.log`；`upload` / `download` / `test` / `add` / `remove` / `list` 等命令目前不写审计。
+4. **审计追踪**：`exec` / `upload` / `download` / `test` 都会写 `~/.ssh-skill/audit.log`（含 `action`、`error_kind`、`error_message`、`retry_count`）；`add` / `remove` / `list` / `vault init` 不写审计。
 
 ### 诊断规则
 
@@ -215,7 +215,17 @@ ssh-skill vault init
 
 **症状**：大文件上传/下载中途断开，或长时间空闲后连接失效
 
-**说明**：客户端已内置 15 秒 SSH keepalive 心跳，且传输失败会自动重试至多 3 次（每次重连整传）。若仍频繁断连，优先排查服务端/NAT/防火墙的空闲超时策略，缩小心跳间隔或调整防火墙会话超时。
+**说明**：客户端内置 keepalive 看门狗（每 15 秒一次 `keepalive@openssh.com` 探测，单次探测最多等 5 秒，连续 3 次失败即判定链路不可用并拆连接；有跳板机时探测的是最外层跳板机链路）。传输失败会自动重试整传，最多 3 次尝试（初试 + 最多 2 次重试），错误信息带真实的 `attempt N/M`。
+
+若仍频繁断连，先看 `--verbose` 的阶段耗时判断卡在哪一段：
+
+```bash
+ssh-skill upload --server prod --local ./big.iso --remote /opt/big.iso --verbose
+```
+
+- `dial` 或 `kex` 很大：链路 RTT 或握手慢，调大 `--connect-timeout`。
+- `session` 中途归零且 `error_kind=network_timeout`：链路静默丢包，调大 `--timeout`；传输停滞阈值（内部固定 30s）到期会以 `ErrTransferStall` 直接失败，不再重试。
+- 反复 `network_disconnected`：优先排查服务端/NAT/防火墙的空闲超时与会话回收策略。
 
 ### 连接超时
 
@@ -223,14 +233,24 @@ ssh-skill vault init
 
 **排查步骤**：
 ```bash
-# 1. 确认网络连通性
+# 1. 加 --verbose 看卡在 dial 还是 kex/auth
+ssh-skill test --server X --verbose
+
+# 2. 确认网络连通性
 ping <host>
 
-# 2. 确认 SSH 端口开放
+# 3. 确认 SSH 端口开放
 nc -zv <host> 22
 
-# 3. 直接用 ssh 测试（排除 ssh-skill 问题）
+# 4. 直接用 ssh 测试（排除 ssh-skill 问题）
 ssh -p 22 <user>@<host> echo OK
+```
+
+高延迟链路可以放宽连接预算（`0` 表示回退默认 30s，不是禁用）：
+
+```bash
+ssh-skill test --server X --connect-timeout 60
+ssh-skill exec --server X --command "systemctl restart app" --connect-timeout 60 --timeout 120
 ```
 
 ### 认证失败
@@ -257,6 +277,92 @@ ssh-skill add --id <server> ... --auth-type key --key-path ~/.ssh/id_rsa
 ```bash
 ssh-skill list    # 查看所有已配置服务器的 ID
 ```
+
+## 弱网与丢包排障
+
+丢包或高延迟链路上，先定位失败阶段，再调参数；不要盲目放大所有超时。
+
+### 第一步：用 `--verbose` 看阶段耗时
+
+```bash
+ssh-skill test --server prod --verbose
+ssh-skill exec --server prod --command "uptime" --verbose
+ssh-skill download --server prod --remote /var/log/app.log --local ./app.log --verbose
+```
+
+stderr 会多出一行：
+
+```text
+[ssh-skill] exec stage=<stage> dial=<n>ms kex=<n>ms auth=<n>ms session=<n>ms total=<n>ms retries=<n> error_kind=<kind>
+```
+
+判读方式：
+
+| 表现 | 含义 | 处置 |
+|------|------|------|
+| `dial` 大、`retries=0` 且超时 | TCP 无法到达或丢包严重 | 调大 `--connect-timeout`；检查路由/防火墙 |
+| `dial` 正常、`kex` 大 | 握手阶段 RTT 高或丢包 | 调大 `--connect-timeout` |
+| `auth` 大 | 认证交互慢（agent/密钥加载） | 检查 agent 与私钥；必要时换 auth 方式 |
+| `session` 大且 `error_kind=network_timeout` | 命令或传输期间链路静默 | 调大 `--timeout`；传输停滞由内部固定 30s 阈值判定，超限即中止本次尝试 |
+| `error_kind=host_key_mismatch` | 服务端主机密钥变了 | 见下方「服务端重建密钥后重新固定主机」 |
+| `retries>0` | 发生过可重试失败 | 结合 `error_kind` 判断是否需要继续调参 |
+
+### 第二步：用 `--json` 拿结构化诊断
+
+```bash
+ssh-skill test --server prod --json
+ssh-skill exec --server prod --command "uptime" --json
+```
+
+JSON 顶层是 `ok` / `error` / `error_kind` / `diagnostics` / `result`。`diagnostics` 里带 `stage`、`error_kind`、`error_message`、`retry_count` 和 `timings`（`dial_ms` / `kex_ms` / `auth_ms` / `session_ms` / `total_ms`），适合直接喂给脚本或 agent 判断。`--json` 时进度条与非结构化 stderr 文本都会关闭。
+
+### 第三步：按链路质量调参
+
+| 参数 | 默认 | 适用场景 | 注意 |
+|------|------|----------|------|
+| `--connect-timeout` | 30s | RTT 高、握手慢 | `0` 回退默认 30s，不是禁用 |
+| `--timeout` | `exec` 30s；`test`/传输 0 | 命令或整次传输耗时不可预期 | `0` 表示不额外设总超时 |
+
+SFTP 包长（32768 字节）、单文件并发请求数（16）与停滞检测阈值（30s）都是内部固定默认值，不提供 flag。它们在代码里按「协议保证所有服务端支持的最大包长 + 摊薄高延迟 RTT」选定，调整需要改 `internal/ssh` 的 `SFTPConfig`。
+
+典型起点：
+
+```bash
+# 高延迟、低丢包：放宽连接与会话预算
+ssh-skill upload --server prod --local ./app.tar.gz --remote /opt/app.tar.gz \
+  --connect-timeout 60 --timeout 1800
+
+# 长命令：单独放大会话总超时
+ssh-skill exec --server prod --command "pg_dump mydb > /tmp/mydb.sql" --timeout 3600
+```
+
+`--connect-timeout` 与 `--timeout` 必须大于等于 0；非法值在连接前直接报错。
+
+### 服务端重建密钥后重新固定主机
+
+服务端重装或轮换主机密钥后，连接会立即失败并报 `host_key_mismatch`（`--verbose` 和审计日志中都是这个 `error_kind`）。这是 TOFU 在按设计工作。
+
+处理顺序：
+
+1. **带外核对**新主机指纹（服务端 `ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub`，或云控制台提供的指纹）。
+2. 核对无误后删除固定文件中的对应条目，或删除整个 `known_hosts` 文件：
+
+   ```bash
+   # 默认位置；改了 SSH_SKILL_CONFIG_DIR 时相应替换目录
+   rm ~/.ssh-skill/servers.json.age.known_hosts
+   ```
+
+3. 重新执行一次连接，新公钥会被自动信任并固定：
+
+   ```bash
+   ssh-skill test --server prod --verbose
+   ```
+
+**不要**为了省事直接关闭校验：默认 CLI 路径始终使用固定文件，`KnownHostsPath` 也不会写进 vault。删除 `known_hosts` 前未核对指纹，等于把首次连接的 MITM 窗口重新打开。跳板机与目标机分别留条目，换密钥时要确认是哪一台。
+
+### vault init 不会清掉已有配置
+
+弱网排查中重新执行 `ssh-skill vault init` 是安全的：它保留已有密钥和已有服务器配置，不会清空服务器列表（详见上文「vault init 行为（幂等）」）。
 
 ## 相关文档
 

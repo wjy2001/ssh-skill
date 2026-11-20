@@ -2,7 +2,7 @@
 title: CLI 命令参考
 description: ssh-skill 全部 CLI 子命令、参数和用法参考
 doc_type: reference
-last_updated: 2026-07-15
+last_updated: 2026-11-20
 audience: [所有开发者, 日常使用者]
 ---
 
@@ -12,9 +12,11 @@ audience: [所有开发者, 日常使用者]
 
 ## 全局约定
 
-- `--server`：引用已配置服务器的 ID（通过 `ssh-skill add --id` 指定）
-- 所有服务器配置和凭证存储在 `~/.ssh-skill/`（可通过 `SSH_SKILL_CONFIG_DIR` 环境变量覆盖）
-- 每个 `exec` 命令自动写入审计日志
+- **没有全局 flag**：`--server` 以及 `--verbose`、`--json`、`--timeout` 等都由各子命令自己的 `flag.FlagSet` 注册，因此只对注册了它的命令有效（例如 `add` 没有 `--server`，`exec` 没有 `--local`）。
+- `--server`：引用已配置服务器的 ID（通过 `ssh-skill add --id` 指定）。
+- 所有服务器配置和凭证存储在 `~/.ssh-skill/`（可通过 `SSH_SKILL_CONFIG_DIR` 环境变量覆盖）。
+- `exec`、`upload`、`download`、`test` 会写入审计日志；`add`、`remove`、`list`、`vault init` 不写。
+- 所有超时类 flag 在连接前校验，非法值直接报错退出，不会打开连接。
 
 ## 命令总览
 
@@ -40,11 +42,13 @@ ssh-skill vault init
 ```
 
 **行为**：
-- 幂等：如果 vault 已存在，重新生成空 servers 列表（保留旧密钥）
-- 生成 32 字节随机 AES-256 密钥
-- 创建空加密配置文件
+- 幂等：vault 已存在时**保留**已有密钥和已有服务器配置，只确保文件和目录存在，不会清空服务器列表。
+- 密钥不存在时生成 32 字节随机 AES-256 密钥（`.vault-key`，权限 0600）。
+- 配置文件不存在时创建空加密配置文件；已存在则解密加载后原样写回。
 
 > 配置目录可通过 `SSH_SKILL_CONFIG_DIR` 环境变量覆盖，**不接受命令行 flag**（这是有意设计，避免每个命令都要重复解析 config-dir flag）。
+
+**如需完全重置**（会丢失已有凭证与配置）：删除整个配置目录后重新初始化。
 
 ---
 
@@ -72,9 +76,9 @@ ssh-skill add [flags]
 | `--port` | int | `22` | SSH 端口 |
 | `--user` | string | `root` | SSH 登录用户名 |
 | `--password` | string | — | 密码（auth-type=password 时必需，加密后存储） |
-| `--key-path` | string | — | 私钥路径（auth-type=key 时使用，支持 `~` 展开） |
+| `--key-path` | string | — | 私钥路径（auth-type=key 时必需，支持 `~` 展开） |
 
-> 注：当前实现不支持 `--key-passphrase`、`--bastion-id`、`--config-dir` 等 flag（虽然代码中 `types.BastionConfig` 类型已定义，但 CLI 未暴露添加入口）。如需 bastion，需手动编辑 vault JSON 后重新加密。
+> 注：当前实现不暴露 `--key-passphrase`、`--bastion-id`、`--config-dir` 等 flag，也不读取 `SSH_AUTH_SOCK`（agent 认证只在连接阶段读取）。如需 bastion，需手动编辑 vault JSON 后重新加密。
 
 ---
 
@@ -99,10 +103,10 @@ ssh-skill remove --id <server-id>
 列出所有已配置的服务器（不含密码）。
 
 ```bash
-ssh-skill list [flags]
+ssh-skill list
 ```
 
-输出表格列：`ID`、`HOST`（`host:port`）、`NAME`、`AUTH`（认证类型；`key` 时可能显示 `key:<path>`）。
+输出表格列：`ID`、`HOST`（`host:port`）、`NAME`、`AUTH`（认证类型；配置了私钥路径时显示 `key:<path>`）。
 
 ---
 
@@ -113,7 +117,7 @@ ssh-skill list [flags]
 审批仅当经 Claude Code skill / Bash 权限策略调用时出现；裸 CLI 二进制直接运行时无审批。
 
 ```bash
-ssh-skill exec --server <id> --command <cmd>
+ssh-skill exec --server <id> --command <cmd> [flags]
 ```
 
 **必需标志**：
@@ -125,9 +129,20 @@ ssh-skill exec --server <id> --command <cmd>
 
 **可选标志**：
 
-| 标志 | 类型 | 默认 | 说明 |
-|------|------|------|------|
-| `--timeout` | int | `30` | 命令超时（秒） |
+| 标志 | 类型 | 默认 | 范围 | 说明 |
+|------|------|------|------|------|
+| `--timeout` | int（秒） | `30` | `>= 0` | **全会话总超时**，覆盖拨号 + 握手 + 命令执行；`0` 表示不设总超时（仍受 `--connect-timeout` 约束） |
+| `--connect-timeout` | int（秒） | `30` | `>= 0` | 单次连接尝试的拨号 + 握手超时；`0` 回退默认 30s |
+| `--verbose` | bool | `false` | — | 向 stderr 打印一行阶段耗时与重试次数 |
+| `--json` | bool | `false` | — | 向 stdout 打印单个 JSON 对象 |
+
+`--verbose` 的行格式：
+
+```text
+[ssh-skill] exec stage=<stage> dial=<n>ms kex=<n>ms auth=<n>ms session=<n>ms total=<n>ms retries=<n> error_kind=<kind>
+```
+
+`--json` 的输出是一个对象：`{ "ok": bool, "error"?: string, "error_kind"?: string, "diagnostics"?: {...}, "result"?: {...} }`；此时 stderr 不输出非结构化文本，进度/耗时信息只出现在 `diagnostics` 里。
 
 **退出码**（方案 B）：
 
@@ -142,7 +157,7 @@ ssh-skill exec --server <id> --command <cmd>
 
 ## upload
 
-上传本地文件到远程服务器（SFTP）。传输失败自动重试整传，至多 3 次（每次重连，错误信息带 `attempt N/3` 前缀）；SFTP 并发读写提升高延迟链路吞吐。
+上传本地文件到远程服务器（SFTP）。
 
 ```bash
 ssh-skill upload --server <id> --local <path> --remote <path> [flags]
@@ -156,11 +171,30 @@ ssh-skill upload --server <id> --local <path> --remote <path> [flags]
 | `--local` | string | 本地文件路径 |
 | `--remote` | string | 远程目标路径 |
 
+**可选标志**（`download` 相同）：
+
+| 标志 | 类型 | 默认 | 范围 | 说明 |
+|------|------|------|------|------|
+| `--connect-timeout` | int（秒） | `30` | `>= 0` | 单次连接尝试的拨号 + 握手超时；`0` 回退默认 30s |
+| `--timeout` | int（秒） | `0` | `>= 0` | 整个传输（含所有重试）的总超时；`0` 表示不额外设限（仅调用方取消与停滞检测生效） |
+| `--verbose` | bool | `false` | — | 向 stderr 打印阶段耗时与重试次数 |
+| `--json` | bool | `false` | — | 向 stdout 打印 JSON；同时关闭进度条 |
+
+SFTP 包长（32768 字节）、单文件并发请求数（16）与停滞检测阈值（30s）是 `internal/ssh` 的固定默认值，**没有对外 flag**；包长 ≤ 32768 时使用受检的 `MaxPacket`。
+
+**可靠性语义**：
+
+- 失败自动重试整传，**最多 3 次尝试（初试 + 最多 2 次重试）**；重试间隔为固定 500ms，每次重连从 0 重传。错误信息带真实尝试序号，例如 `upload attempt 2/3: ...`。
+- 上传是**原子替换**：先写远端同目录的固定临时路径 `<remote>.ssh-skill-tmp`，`Truncate` 修正并发写尾部空洞并做一次 `Stat` 大小校验后再 `PosixRename` 覆盖，服务端不支持 POSIX rename 时才回退到 `Rename`；rename 失败即报错，不删除远端原有目标文件，临时文件尽力清理。
+- 永久错误不重试：本地文件不存在/是目录、权限拒绝、大小校验失败、服务端 SFTP 状态码表示的不支持或无效文件名等。
+- 停滞超过内部 30s 阈值视为失败并中止本次尝试，不做无意义重试。
+- 进度条只写 stderr；`--json` 时不渲染。
+
 ---
 
 ## download
 
-从远程服务器下载文件（SFTP）。传输失败自动重试整传，至多 3 次（每次重连，错误信息带 `attempt N/3` 前缀）。
+从远程服务器下载文件（SFTP）。
 
 ```bash
 ssh-skill download --server <id> --remote <path> --local <path> [flags]
@@ -174,11 +208,15 @@ ssh-skill download --server <id> --remote <path> --local <path> [flags]
 | `--remote` | string | 远程文件路径 |
 | `--local` | string | 本地目标路径 |
 
+**可选标志**：与 `upload` 完全一致（见上表）。
+
+**可靠性语义**：与 `upload` 相同的重试上限与 `attempt N/M` 错误前缀；下载先写本地临时文件，校验字节数与文件大小一致、`Sync` 落盘后再 `os.Rename` 覆盖目标，失败不会留下半截文件。
+
 ---
 
 ## test
 
-测试与服务器的 SSH 连接。验证认证、加密和网络连通性。
+测试与服务器的 SSH 连接。验证认证、加密、网络连通性和主机密钥固定状态。
 
 ```bash
 ssh-skill test --server <id> [flags]
@@ -190,8 +228,23 @@ ssh-skill test --server <id> [flags]
 |------|------|------|
 | `--server` | string | 目标服务器 ID |
 
-**输出**：成功时输出类似 `Connection to <host:port> OK — <N>ms` 的消息；失败时输出具体错误原因。
+**可选标志**：
 
+| 标志 | 类型 | 默认 | 范围 | 说明 |
+|------|------|------|------|------|
+| `--connect-timeout` | int（秒） | `30` | `>= 0` | 单次连接尝试的拨号 + 握手超时；`0` 回退默认 30s |
+| `--timeout` | int（秒） | `0` | `>= 0` | 整个 `test` 操作的总超时；`0` 表示只有连接超时生效 |
+| `--verbose` | bool | `false` | — | 向 stderr 打印阶段耗时与重试次数 |
+| `--json` | bool | `false` | — | 向 stdout 打印 JSON |
+
+**输出**：
+
+- 成功：`Connection to <id> (<user>@<host>:<port>) OK — <N>ms`
+- 失败：`Connection to <id> (<user>@<host>:<port>) FAILED: <原因>`
+
+`<host>:<port>` 由 `net.JoinHostPort` 生成，IPv6 字面量会自动加方括号，例如 `Connection to web (root@[::1]:22) OK — 12ms`。`--json` 时输出 `TestResult` 与 `diagnostics`，不再打印这两行文本。
+
+`test` 与 `exec` 使用完全相同的认证、加密、重试与主机密钥校验路径。
 
 ---
 
@@ -199,4 +252,5 @@ ssh-skill test --server <id> [flags]
 
 - 总索引：[`index.md`](./index.md)
 - [`getting-started.md`](./getting-started.md) — 首次安装和使用教程
-- [`security.md`](./security.md) — 加密和凭证存储细节
+- [`security.md`](./security.md) — 加密、凭证存储与主机密钥校验
+- [`guides.md`](./guides.md) — 弱网排障与部署
