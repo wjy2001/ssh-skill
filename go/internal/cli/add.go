@@ -4,7 +4,6 @@ import (
 	"flag"
 	"fmt"
 	"os"
-	"strconv"
 
 	"ssh-skill/internal/types"
 )
@@ -82,6 +81,6 @@ func cmdAdd(args []string) error {
 		return err
 	}
 
-	fmt.Printf("Server '%s' (%s@%s:%s) added.\n", server.ID, server.User, server.Host, strconv.Itoa(server.Port))
+	fmt.Printf("Server '%s' (%s@%s) added.\n", server.ID, server.User, hostPort(server.Host, server.Port))
 	return nil
 }

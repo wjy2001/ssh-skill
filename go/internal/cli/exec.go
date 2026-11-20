@@ -15,13 +15,20 @@ func cmdExec(args []string) error {
 	fs := flag.NewFlagSet("exec", flag.ExitOnError)
 	serverID := fs.String("server", "", "Server identifier")
 	command := fs.String("command", "", "Command to execute")
-	timeoutSec := fs.Int("timeout", 30, "Command timeout in seconds")
+	timeoutSec := fs.Int("timeout", 30, "Total command timeout in seconds (0 = no session timeout)")
+	connectTimeoutSec := fs.Int("connect-timeout", 30, "Connection timeout in seconds")
+	verbose := fs.Bool("verbose", false, "Print stage timings and retries to stderr")
+	jsonOut := fs.Bool("json", false, "Print a single JSON object to stdout")
 	fs.Parse(args)
 
 	if *serverID == "" || *command == "" {
-		fmt.Fprintln(os.Stderr, "Required flags: --server, --command")
-		fs.Usage()
-		return fmt.Errorf("missing required flags")
+		return fmt.Errorf("missing required flags: --server and --command are required")
+	}
+	if *timeoutSec < 0 {
+		return fmt.Errorf("invalid --timeout %d: must be >= 0", *timeoutSec)
+	}
+	if *connectTimeoutSec < 0 {
+		return fmt.Errorf("invalid --connect-timeout %d: must be >= 0", *connectTimeoutSec)
 	}
 
 	app, err := Load()
@@ -29,55 +36,53 @@ func cmdExec(args []string) error {
 		return err
 	}
 
-	// resolveServer looks up the server and decrypts the password in-place,
-	// returning a ServerConfig ready for SSH connection. We pass this cfg
-	// (not app.Vault) to ssh.Exec so the decrypted password is actually used.
+	// resolveServer returns a decrypted copy of the vault entry, so ssh.Exec
+	// never sees the still-encrypted password stored in app.Vault.
 	cfg, err := resolveServer(app, *serverID)
 	if err != nil {
-		return fmt.Errorf("server '%s' not found in local configuration", *serverID)
+		return reportFailure(os.Stdout, fmt.Errorf("server '%s': %w", *serverID, err), outputOptions{JSON: *jsonOut})
 	}
 
-	ctx := context.Background()
-	timeout := time.Duration(*timeoutSec) * time.Second
+	result, execErr := ssh.ExecWithOptions(context.Background(), cfg, *command, ssh.ExecOptions{
+		Timeout: time.Duration(*timeoutSec) * time.Second,
+		Connect: ssh.ConnectOptions{
+			ConnectTimeout: time.Duration(*connectTimeoutSec) * time.Second,
+		},
+	})
 
-	result, execErr := ssh.Exec(ctx, cfg, *command, timeout)
-
-	// Defensive nil check: ssh.Exec only returns nil result on programmer error,
-	// but guard against regressions so an audit entry is still written.
+	// Defensive nil check: ssh.ExecWithOptions only returns nil on programmer
+	// error, but an audit entry must still be written.
 	if result == nil {
 		result = &types.ExecResult{
-			ServerID: *serverID,
-			Command:  *command,
-			ExitCode: -1,
+			ServerID:    cfg.ID,
+			Command:     *command,
+			ExitCode:    -1,
+			Diagnostics: &types.DiagnosticInfo{},
 		}
 	}
 
-	// Write audit log entry (best-effort; does not block command output).
-	auditEntry := &types.AuditEntry{
-		Timestamp:  time.Now().UTC().Format(time.RFC3339),
-		ServerID:   result.ServerID,
-		ServerHost: fmt.Sprintf("%s:%d", cfg.Host, cfg.Port),
-		Command:    result.Command,
-		ExitCode:   result.ExitCode,
-		StdoutLen:  len(result.Stdout),
-		StderrLen:  len(result.Stderr),
-		DurationMs: result.DurationMs,
-	}
-	if auditErr := app.AuditLog.Log(auditEntry); auditErr != nil {
-		fmt.Fprintf(os.Stderr, "warning: audit log write failed: %v\n", auditErr)
-	}
+	app.logAudit(execAuditEntry(cfg, result, execErr), *jsonOut)
 
-	if execErr != nil {
-		fmt.Fprintln(os.Stderr, execErr)
-	}
+	return reportExec(os.Stdout, os.Stderr, result, execErr, outputOptions{Verbose: *verbose, JSON: *jsonOut})
+}
 
-	// Print output.
-	if result.Stdout != "" {
-		fmt.Print(result.Stdout)
+// execAuditEntry builds the audit record for a command execution.
+func execAuditEntry(cfg *types.ServerConfig, result *types.ExecResult, execErr error) *types.AuditEntry {
+	entry := &types.AuditEntry{
+		Timestamp:    time.Now().UTC().Format(time.RFC3339),
+		Action:       "exec",
+		ServerID:     result.ServerID,
+		ServerHost:   hostPort(cfg.Host, cfg.Port),
+		Command:      result.Command,
+		ExitCode:     result.ExitCode,
+		StdoutLen:    len(result.Stdout),
+		StderrLen:    len(result.Stderr),
+		DurationMs:   result.DurationMs,
+		ErrorKind:    kindOf(result.Diagnostics, execErr),
+		ErrorMessage: messageOf(result.Diagnostics, execErr),
 	}
-	if result.Stderr != "" {
-		fmt.Fprint(os.Stderr, result.Stderr)
+	if result.Diagnostics != nil {
+		entry.RetryCount = result.Diagnostics.RetryCount
 	}
-
-	return execErr
+	return entry
 }

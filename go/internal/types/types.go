@@ -41,6 +41,57 @@ type ServerConfig struct {
 	Auth    AuthConfig     `json:"auth"`
 	Bastion *BastionConfig `json:"bastion,omitempty"`
 	Tags    []string       `json:"tags,omitempty"`
+
+	// KnownHostsPath, when set, pins this server's host key to the given
+	// known_hosts file (auto-trust on first connect, reject changes after).
+	// Empty means "accept any host key" (legacy behaviour). It is never
+	// serialized into the vault.
+	KnownHostsPath string `json:"-"`
+}
+
+// ErrorKind classifies an SSH-related failure for diagnostics and retry policy.
+type ErrorKind string
+
+const (
+	ErrKindNetworkTimeout      ErrorKind = "network_timeout"
+	ErrKindNetworkDisconnected ErrorKind = "network_disconnected"
+	ErrKindAuthFailed          ErrorKind = "auth_failed"
+	ErrKindHostKeyMismatch     ErrorKind = "host_key_mismatch"
+	ErrKindConfigInvalid       ErrorKind = "config_invalid"
+	ErrKindProtocol            ErrorKind = "protocol_error"
+	ErrKindCanceled            ErrorKind = "canceled"
+	ErrKindUnknown             ErrorKind = "unknown"
+)
+
+// StageTimings records per-stage latency (milliseconds) for a connection or
+// operation, used by --verbose/--json diagnostics and audit records.
+type StageTimings struct {
+	DialMs    int64 `json:"dial_ms,omitempty"`
+	KexMs     int64 `json:"kex_ms,omitempty"`
+	AuthMs    int64 `json:"auth_ms,omitempty"`
+	SessionMs int64 `json:"session_ms,omitempty"`
+	TotalMs   int64 `json:"total_ms,omitempty"`
+}
+
+// DiagnosticInfo is the structured failure/success diagnostic attached to
+// results and returned alongside connection attempts.
+type DiagnosticInfo struct {
+	Stage        string       `json:"stage,omitempty"`
+	ErrorKind    ErrorKind    `json:"error_kind,omitempty"`
+	ErrorMessage string       `json:"error_message,omitempty"`
+	RetryCount   int          `json:"retry_count,omitempty"`
+	Timings      StageTimings `json:"timings"`
+}
+
+// TestResult is the structured result of a connection test.
+type TestResult struct {
+	ServerID    string          `json:"server_id"`
+	Host        string          `json:"host"`
+	Port        int             `json:"port"`
+	User        string          `json:"user"`
+	OK          bool            `json:"ok"`
+	DurationMs  int64           `json:"duration_ms"`
+	Diagnostics *DiagnosticInfo `json:"diagnostics,omitempty"`
 }
 
 // Vault is the encrypted storage container holding all server configurations.
@@ -51,20 +102,22 @@ type Vault struct {
 
 // ExecResult is the result of executing a command on a remote server.
 type ExecResult struct {
-	ServerID   string `json:"server_id"`
-	Command    string `json:"command"`
-	Stdout     string `json:"stdout"`
-	Stderr     string `json:"stderr"`
-	ExitCode   int    `json:"exit_code"`
-	DurationMs int64  `json:"duration_ms"`
+	ServerID    string          `json:"server_id"`
+	Command     string          `json:"command"`
+	Stdout      string          `json:"stdout"`
+	Stderr      string          `json:"stderr"`
+	ExitCode    int             `json:"exit_code"`
+	DurationMs  int64           `json:"duration_ms"`
+	Diagnostics *DiagnosticInfo `json:"diagnostics,omitempty"`
 }
 
 // FileTransferResult is the result of uploading or downloading a file.
 type FileTransferResult struct {
-	ServerID   string `json:"server_id"`
-	Path       string `json:"path"`
-	SizeBytes  int64  `json:"size_bytes"`
-	DurationMs int64  `json:"duration_ms"`
+	ServerID    string          `json:"server_id"`
+	Path        string          `json:"path"`
+	SizeBytes   int64           `json:"size_bytes"`
+	DurationMs  int64           `json:"duration_ms"`
+	Diagnostics *DiagnosticInfo `json:"diagnostics,omitempty"`
 }
 
 // ProgressCallback is called during file transfers to report progress.
@@ -76,12 +129,17 @@ type ProgressCallback func(bytesTransferred, totalBytes int64, elapsed time.Dura
 // AuditEntry represents a single command execution audit record.
 // Stored as JSONL in ~/.ssh-skill/audit.log.
 type AuditEntry struct {
-	Timestamp  string `json:"timestamp"`
-	ServerID   string `json:"server_id"`
-	ServerHost string `json:"server_host"`
-	Command    string `json:"command"`
-	ExitCode   int    `json:"exit_code"`
-	StdoutLen  int    `json:"stdout_len"`
-	StderrLen  int    `json:"stderr_len"`
-	DurationMs int64  `json:"duration_ms"`
+	Timestamp    string    `json:"timestamp"`
+	ServerID     string    `json:"server_id"`
+	ServerHost   string    `json:"server_host"`
+	Command      string    `json:"command"`
+	Path         string    `json:"path,omitempty"`
+	ExitCode     int       `json:"exit_code"`
+	StdoutLen    int       `json:"stdout_len"`
+	StderrLen    int       `json:"stderr_len"`
+	DurationMs   int64     `json:"duration_ms"`
+	Action       string    `json:"action,omitempty"`
+	ErrorKind    ErrorKind `json:"error_kind,omitempty"`
+	ErrorMessage string    `json:"error_message,omitempty"`
+	RetryCount   int       `json:"retry_count,omitempty"`
 }

@@ -1,9 +1,12 @@
 package ssh
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
+	"path"
 	"path/filepath"
 	"time"
 
@@ -12,31 +15,84 @@ import (
 	"ssh-skill/internal/types"
 )
 
-// newSFTPClient 创建启用并发传输的 SFTP 客户端。
-// conn 是本包 Client wrapper；内部取 conn.Client 传给 sftp.NewClient。
-// maxConcurrent 是单文件并发读写请求数上限。
-func newSFTPClient(conn *Client, maxConcurrent int) (*sftp.Client, error) {
-	sftpClient, err := sftp.NewClient(conn.Client,
+// Default SFTP reliability knobs. 32KB is the largest packet size every SFTP
+// server is required to support; larger values are only used when explicitly
+// configured.
+const (
+	DefaultSFTPPacketSize    = 32768
+	DefaultSFTPMaxConcurrent = 16
+	DefaultSFTPStallTimeout  = 30 * time.Second
+)
+
+// SFTPConfig configures SFTP transfer reliability. Zero values use defaults.
+type SFTPConfig struct {
+	PacketSize    int
+	MaxConcurrent int
+	StallTimeout  time.Duration
+}
+
+// remoteTempSuffix is the deterministic sibling path used while a remote file
+// is being replaced. Each attempt rewrites the same temporary path, so a
+// cleanup that could not run over a dead connection never accumulates orphans.
+const remoteTempSuffix = ".ssh-skill-tmp"
+
+func withSFTPDefaults(cfg SFTPConfig) SFTPConfig {
+	if cfg.PacketSize <= 0 {
+		cfg.PacketSize = DefaultSFTPPacketSize
+	}
+	if cfg.MaxConcurrent <= 0 {
+		cfg.MaxConcurrent = DefaultSFTPMaxConcurrent
+	}
+	if cfg.StallTimeout <= 0 {
+		cfg.StallTimeout = DefaultSFTPStallTimeout
+	}
+	return cfg
+}
+
+// newSFTPClient creates an SFTP client with concurrent reads/writes and the
+// configured packet size and per-file concurrency. The subsystem handshake is
+// bounded by ctx: the connection is closed when ctx expires or is torn down, so
+// a blocked sftp.NewClient cannot outlive the transfer deadline.
+func newSFTPClient(ctx context.Context, conn *Client, sftpCfg SFTPConfig) (*sftp.Client, error) {
+	cfg := withSFTPDefaults(sftpCfg)
+
+	opts := []sftp.ClientOption{
 		sftp.UseConcurrentWrites(true),
 		sftp.UseConcurrentReads(true),
-		// MaxPacketUnchecked: pkg/sftp 默认单包 32KB (1<<15)；提到 64KB 以摊薄高延迟链路的 RTT。
-		// 原始代码未设置此 option，使用默认 32KB。
-		sftp.MaxPacketUnchecked(64*1024),
-		sftp.MaxConcurrentRequestsPerFile(maxConcurrent),
-	)
-	if err != nil {
-		return nil, fmt.Errorf("start sftp: %w", err)
+		sftp.MaxConcurrentRequestsPerFile(cfg.MaxConcurrent),
+	}
+	if cfg.PacketSize <= DefaultSFTPPacketSize {
+		opts = append(opts, sftp.MaxPacket(cfg.PacketSize))
+	} else {
+		opts = append(opts, sftp.MaxPacketUnchecked(cfg.PacketSize))
+	}
+
+	guard := newSessionGuard(ctx, conn)
+	sftpClient, sftpErr := sftp.NewClient(conn.Client, opts...)
+	guard.release()
+	if sftpErr != nil {
+		return nil, fmt.Errorf("start sftp: %w", sftpErr)
 	}
 	return sftpClient, nil
 }
 
-// uploadFile 通过已建好的 sftpClient 把本地文件传到远端，返回实际写入字节数。
-// 启用并发写时 pkg/sftp 可能留下文件空洞，必须在 io.Copy 完成后调用
-// Truncate 把远程文件修正到实际写入大小。
-func uploadFile(sftpClient *sftp.Client, localPath, remotePath string, onProgress types.ProgressCallback) (int64, error) {
+// isSFTPOpUnsupported reports whether the server rejected posix-rename@openssh.com.
+func isSFTPOpUnsupported(err error) bool {
+	var statusErr *sftp.StatusError
+	if errors.As(err, &statusErr) {
+		return statusErr.Code == uint32(sftp.ErrSSHFxOpUnsupported)
+	}
+	return errors.Is(err, sftp.ErrSSHFxOpUnsupported)
+}
+
+// uploadFile copies a local file to the remote server via SFTP and atomically
+// replaces the destination. It never writes through the destination path: the
+// data goes to a deterministic temporary sibling, which is size-verified and
+// then renamed over the target. On any failure the temporary file is removed
+// and the existing destination is left untouched.
+func uploadFile(sftpClient *sftp.Client, localPath, remotePath string, onProgress types.ProgressCallback, progress *transferProgress) (int64, error) {
 	start := time.Now()
 
-	// Open local file.
 	localFile, err := os.Open(localPath)
 	if err != nil {
 		return 0, fmt.Errorf("open local file %s: %w", localPath, err)
@@ -47,52 +103,89 @@ func uploadFile(sftpClient *sftp.Client, localPath, remotePath string, onProgres
 	if err != nil {
 		return 0, fmt.Errorf("stat local file %s: %w", localPath, err)
 	}
+	if localInfo.IsDir() {
+		return 0, fmt.Errorf("%w: local path %s is a directory", ErrConfigInvalid, localPath)
+	}
 
-	// Ensure remote directory exists.
-	remoteDir := filepath.Dir(remotePath)
+	// Remote paths are POSIX paths, independent of the local OS separator.
+	remoteDir := path.Dir(remotePath)
 	if remoteDir != "." && remoteDir != "/" {
 		if err := sftpClient.MkdirAll(remoteDir); err != nil {
 			return 0, fmt.Errorf("create remote dir %s: %w", remoteDir, err)
 		}
 	}
+	tmpRemotePath := remotePath + remoteTempSuffix
 
-	// Create remote file.
-	remoteFile, err := sftpClient.Create(remotePath)
+	landed := false
+	defer func() {
+		if !landed {
+			// Best effort: a lost connection may make cleanup impossible, but
+			// the target path is never touched by this cleanup.
+			_ = sftpClient.Remove(tmpRemotePath)
+		}
+	}()
+
+	remoteFile, err := sftpClient.Create(tmpRemotePath)
 	if err != nil {
-		return 0, fmt.Errorf("create remote file %s: %w", remotePath, err)
+		return 0, fmt.Errorf("create remote temp file %s: %w", tmpRemotePath, err)
 	}
-	defer remoteFile.Close()
 
-	// Wrap local file with progress tracking and use buffered copy.
-	src := newProgressReader(localFile, localInfo.Size(), onProgress)
+	src := &progressReader{r: localFile, m: newProgressMeter(localInfo.Size(), onProgress, progress.mark)}
 	buf := make([]byte, transferBufferSize)
 	written, err := io.CopyBuffer(remoteFile, src, buf)
 	if err != nil {
+		_ = remoteFile.Close()
 		return written, fmt.Errorf("transfer: %w", err)
 	}
 
-	// Concurrent writes may leave the remote file with a trailing hole;
-	// truncate to the actual number of bytes written.
+	// Concurrent writes may leave a trailing hole in the remote file.
 	if err := remoteFile.Truncate(written); err != nil {
-		return written, fmt.Errorf("truncate remote file %s: %w", remotePath, err)
+		_ = remoteFile.Close()
+		return written, fmt.Errorf("truncate remote temp file %s: %w", tmpRemotePath, err)
+	}
+	if err := remoteFile.Close(); err != nil {
+		return written, fmt.Errorf("close remote temp file %s: %w", tmpRemotePath, err)
 	}
 
-	// Final progress tick at 100%.
+	remoteStat, err := sftpClient.Stat(tmpRemotePath)
+	if err != nil {
+		return written, fmt.Errorf("stat remote temp file %s: %w", tmpRemotePath, err)
+	}
+	if remoteStat.Size() != localInfo.Size() {
+		return written, fmt.Errorf("remote size %d does not match local size %d for %s", remoteStat.Size(), localInfo.Size(), remotePath)
+	}
+
+	// Prefer the POSIX rename extension (atomic replace); fall back to the
+	// standard rename on servers that reject it.
+	if err := sftpClient.PosixRename(tmpRemotePath, remotePath); err != nil {
+		if !isSFTPOpUnsupported(err) {
+			return written, fmt.Errorf("rename %s to %s: %w", tmpRemotePath, remotePath, err)
+		}
+		if renameErr := sftpClient.Rename(tmpRemotePath, remotePath); renameErr != nil {
+			return written, fmt.Errorf("rename %s to %s: %w", tmpRemotePath, remotePath, renameErr)
+		}
+	}
+	landed = true
+
+	// Exactly one 100% tick, after the destination has been replaced.
 	if onProgress != nil {
 		onProgress(written, localInfo.Size(), time.Since(start))
 	}
-
 	return written, nil
 }
 
-// downloadFile 通过已建好的 sftpClient 把远程文件拉到本地，返回实际写入字节数。
-func downloadFile(sftpClient *sftp.Client, remotePath, localPath string, onProgress types.ProgressCallback) (int64, error) {
+// downloadFile copies a remote file to the local machine via SFTP. Data is
+// written to a temporary file in the destination directory, size-verified,
+// synced, and then renamed over the target, so a failed transfer never leaves
+// a partial destination behind.
+func downloadFile(sftpClient *sftp.Client, remotePath, localPath string, onProgress types.ProgressCallback, progress *transferProgress) (int64, error) {
 	start := time.Now()
 
-	// Open remote file.
 	remoteFile, err := sftpClient.Open(remotePath)
 	if err != nil {
-		return 0, fmt.Errorf("open remote file %s: %w", remotePath, err)
+		// ClassifyError understands *os.PathError even when pkg/sftp returns a
+		// bare os.ErrNotExist/os.ErrPermission.
+		return 0, &os.PathError{Op: "open", Path: remotePath, Err: err}
 	}
 	defer remoteFile.Close()
 
@@ -100,36 +193,57 @@ func downloadFile(sftpClient *sftp.Client, remotePath, localPath string, onProgr
 	if err != nil {
 		return 0, fmt.Errorf("stat remote file %s: %w", remotePath, err)
 	}
+	if remoteInfo.IsDir() {
+		return 0, fmt.Errorf("%w: remote path %s is a directory", ErrConfigInvalid, remotePath)
+	}
 
-	// Ensure local directory exists.
 	localDir := filepath.Dir(localPath)
 	if localDir != "." {
-		if err := os.MkdirAll(localDir, 0755); err != nil {
+		if err := os.MkdirAll(localDir, 0o755); err != nil {
 			return 0, fmt.Errorf("create local dir %s: %w", localDir, err)
 		}
 	}
 
-	// Create local file.
-	localFile, err := os.Create(localPath)
+	tmpFile, err := os.CreateTemp(localDir, ".ssh-skill-tmp-*")
 	if err != nil {
-		return 0, fmt.Errorf("create local file %s: %w", localPath, err)
+		return 0, fmt.Errorf("create local temp file: %w", err)
 	}
-	defer localFile.Close()
+	tmpPath := tmpFile.Name()
 
-	// Wrap local file with progress tracking; remoteFile.WriteTo drives the copy.
-	dst := newProgressWriter(localFile, remoteInfo.Size(), onProgress)
-	// 原始: io.CopyBuffer(localFile, src, buf) — dst=os.File 实现 ReaderFrom，
-	// os.File.ReadFrom 不认识 progressReader → 回退 32KB 串行读，仅 ~2.5MB/s。
-	// 改为走 remoteFile.WriteTo(progressWriter) 以触发 pkg/sftp 并发读。
+	landed := false
+	defer func() {
+		if !landed {
+			_ = tmpFile.Close()
+			_ = os.Remove(tmpPath)
+		}
+	}()
+
+	dst := &progressWriter{w: tmpFile, m: newProgressMeter(remoteInfo.Size(), onProgress, progress.mark)}
 	written, err := remoteFile.WriteTo(dst)
 	if err != nil {
 		return written, fmt.Errorf("transfer: %w", err)
 	}
+	if err := tmpFile.Sync(); err != nil {
+		return written, fmt.Errorf("sync local temp file: %w", err)
+	}
+	tmpInfo, err := tmpFile.Stat()
+	if err != nil {
+		return written, fmt.Errorf("stat local temp file: %w", err)
+	}
+	if tmpInfo.Size() != remoteInfo.Size() {
+		return written, fmt.Errorf("local temp size %d does not match remote size %d for %s", tmpInfo.Size(), remoteInfo.Size(), remotePath)
+	}
+	if err := tmpFile.Close(); err != nil {
+		return written, fmt.Errorf("close local temp file: %w", err)
+	}
+	if err := os.Rename(tmpPath, localPath); err != nil {
+		return written, fmt.Errorf("rename local temp file to %s: %w", localPath, err)
+	}
+	landed = true
 
-	// Final progress tick at 100%.
+	// Exactly one 100% tick, after the destination has been replaced.
 	if onProgress != nil {
 		onProgress(written, remoteInfo.Size(), time.Since(start))
 	}
-
 	return written, nil
 }

@@ -17,7 +17,11 @@ var version = "dev"
 func main() {
 	cli.SetVersion(version)
 	if err := cli.Run(os.Args); err != nil {
-		fmt.Fprintln(os.Stderr, err)
+		// Subcommands that already printed their failure (a formatted "FAILED:"
+		// line, a usage hint or a --json document) must not be printed twice.
+		if !cli.IsReported(err) {
+			fmt.Fprintln(os.Stderr, err)
+		}
 		os.Exit(1)
 	}
 }

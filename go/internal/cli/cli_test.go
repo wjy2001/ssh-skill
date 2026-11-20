@@ -2,10 +2,15 @@ package cli
 
 import (
 	"bytes"
+	"encoding/json"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"ssh-skill/internal/ssh"
+	"ssh-skill/internal/types"
 )
 
 // withTempConfigDir points SSH_SKILL_CONFIG_DIR at a fresh temp dir for the
@@ -192,5 +197,645 @@ func TestCmdVaultInit(t *testing.T) {
 	}
 	if _, err := os.Stat(vaultPath); err != nil {
 		t.Errorf("vault file not created: %v", err)
+	}
+}
+
+// ===========================================================================
+// U3 CLI/diagnostics tests: server resolution, flags, --verbose/--json output,
+// single-shot stderr reporting, audit records and IPv6 formatting.
+// ===========================================================================
+
+// captureBoth captures stdout and stderr around fn.
+func captureBoth(t *testing.T, fn func()) (stdout, stderr string) {
+	t.Helper()
+	stderr = captureStderr(t, func() {
+		stdout = captureStdout(t, fn)
+	})
+	return stdout, stderr
+}
+
+// closedPort returns a localhost port that is guaranteed to refuse connections,
+// so commands exercise the real dial path without an SSH server.
+func closedPort(t *testing.T) int {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	port := ln.Addr().(*net.TCPAddr).Port
+	if err := ln.Close(); err != nil {
+		t.Fatalf("close listener: %v", err)
+	}
+	return port
+}
+
+// storeServer persists a password-authenticated server entry so the commands
+// under test can load it through Load().
+func storeServer(t *testing.T, id, host string, port int, user string) {
+	t.Helper()
+	app, err := Load()
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	encrypted, err := encryptField(app.VaultKey, "testpass")
+	if err != nil {
+		t.Fatalf("encrypt password: %v", err)
+	}
+	app.Vault.Servers = append(app.Vault.Servers, types.ServerConfig{
+		ID:   id,
+		Host: host,
+		Port: port,
+		User: user,
+		Auth: types.AuthConfig{Method: types.AuthPassword, EncryptedPassword: encrypted},
+	})
+	if err := app.Save(); err != nil {
+		t.Fatalf("Save: %v", err)
+	}
+}
+
+// readAuditEntries parses every JSONL audit record written so far.
+func readAuditEntries(t *testing.T) []types.AuditEntry {
+	t.Helper()
+	app, err := Load()
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	raw, err := os.ReadFile(app.AuditLog.Path())
+	if err != nil {
+		t.Fatalf("read audit log: %v", err)
+	}
+	var entries []types.AuditEntry
+	for _, line := range strings.Split(strings.TrimSpace(string(raw)), "\n") {
+		if strings.TrimSpace(line) == "" {
+			continue
+		}
+		var entry types.AuditEntry
+		if err := json.Unmarshal([]byte(line), &entry); err != nil {
+			t.Fatalf("audit line %q is not JSON: %v", line, err)
+		}
+		entries = append(entries, entry)
+	}
+	return entries
+}
+
+func TestResolveServerClonesAndDecryptsBastion(t *testing.T) {
+	withTempConfigDir(t)
+
+	app, err := Load()
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	password, err := encryptField(app.VaultKey, "topsecret")
+	if err != nil {
+		t.Fatalf("encrypt password: %v", err)
+	}
+	bastionPassword, err := encryptField(app.VaultKey, "jumpsecret")
+	if err != nil {
+		t.Fatalf("encrypt bastion password: %v", err)
+	}
+	app.Vault.Servers = append(app.Vault.Servers, types.ServerConfig{
+		ID:   "prod",
+		Host: "10.0.0.1",
+		Port: 2222,
+		User: "deploy",
+		Auth: types.AuthConfig{Method: types.AuthPassword, EncryptedPassword: password},
+		Tags: []string{"prod"},
+		Bastion: &types.BastionConfig{
+			Host: "10.0.0.9",
+			Port: 22,
+			User: "jump",
+			Auth: types.AuthConfig{Method: types.AuthPassword, EncryptedPassword: bastionPassword},
+		},
+	})
+
+	cfg, err := resolveServer(app, "prod")
+	if err != nil {
+		t.Fatalf("resolveServer: %v", err)
+	}
+
+	if cfg.Auth.EncryptedPassword != "topsecret" {
+		t.Errorf("server password = %q, want the decrypted value", cfg.Auth.EncryptedPassword)
+	}
+	if cfg.Bastion == nil || cfg.Bastion.Auth.EncryptedPassword != "jumpsecret" {
+		t.Errorf("bastion password = %+v, want the decrypted value", cfg.Bastion)
+	}
+	if want := ssh.ComputeKnownHostsPath(app.VaultPath); cfg.KnownHostsPath != want {
+		t.Errorf("KnownHostsPath = %q, want %q", cfg.KnownHostsPath, want)
+	}
+
+	// The in-memory vault must stay encrypted and unshared with the caller.
+	stored := app.Vault.Servers[0]
+	if stored.Auth.EncryptedPassword != password {
+		t.Errorf("vault password was mutated: %q", stored.Auth.EncryptedPassword)
+	}
+	if stored.Bastion.Auth.EncryptedPassword != bastionPassword {
+		t.Errorf("vault bastion password was mutated: %q", stored.Bastion.Auth.EncryptedPassword)
+	}
+	if stored.Bastion == cfg.Bastion {
+		t.Error("bastion pointer is shared with the vault; a caller write would corrupt app.Vault")
+	}
+	cfg.Tags[0] = "mutated"
+	if stored.Tags[0] != "prod" {
+		t.Errorf("vault tags were mutated through the returned config: %v", stored.Tags)
+	}
+}
+
+func TestResolveServerUnknownID(t *testing.T) {
+	withTempConfigDir(t)
+
+	app, err := Load()
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if _, err := resolveServer(app, "ghost"); err == nil {
+		t.Fatal("expected an error for an unknown server id")
+	}
+}
+
+func TestHostPortBracketsIPv6(t *testing.T) {
+	if got := hostPort("::1", 2222); got != "[::1]:2222" {
+		t.Errorf("hostPort(::1) = %q, want [::1]:2222", got)
+	}
+	if got := hostPort("10.0.0.1", 22); got != "10.0.0.1:22" {
+		t.Errorf("hostPort(10.0.0.1) = %q, want 10.0.0.1:22", got)
+	}
+
+	withTempConfigDir(t)
+	out := captureStdout(t, func() {
+		if err := cmdAdd([]string{"--id", "v6", "--host", "::1", "--auth-type", "agent"}); err != nil {
+			t.Errorf("cmdAdd: %v", err)
+		}
+	})
+	if !strings.Contains(out, "[::1]:22") {
+		t.Errorf("add output = %q, want the IPv6 host bracketed", out)
+	}
+}
+
+func TestCmdExecInvalidFlags(t *testing.T) {
+	withTempConfigDir(t)
+
+	cases := [][]string{
+		{"--server", "web", "--command", "uptime", "--timeout", "-1"},
+		{"--server", "web", "--command", "uptime", "--connect-timeout", "-1"},
+	}
+	for _, args := range cases {
+		if err := cmdExec(args); err == nil {
+			t.Errorf("cmdExec(%v) = nil error, want a validation error", args)
+		}
+	}
+}
+
+func TestCmdTestInvalidFlags(t *testing.T) {
+	withTempConfigDir(t)
+
+	cases := [][]string{
+		{"--server", "web", "--timeout", "-1"},
+		{"--server", "web", "--connect-timeout", "-1"},
+	}
+	for _, args := range cases {
+		if err := cmdTest(args); err == nil {
+			t.Errorf("cmdTest(%v) = nil error, want a validation error", args)
+		}
+	}
+}
+
+func TestTransferInvalidFlags(t *testing.T) {
+	withTempConfigDir(t)
+
+	cases := []struct {
+		name string
+		args []string
+	}{
+		{"negative timeout", []string{"--timeout", "-1"}},
+		{"negative connect timeout", []string{"--connect-timeout", "-1"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			up := append([]string{"--server", "web", "--local", "src.bin", "--remote", "/tmp/src.bin"}, tc.args...)
+			if err := cmdUpload(up); err == nil {
+				t.Errorf("cmdUpload(%v) = nil error, want a validation error", up)
+			}
+			down := append([]string{"--server", "web", "--remote", "/tmp/src.bin", "--local", "dst.bin"}, tc.args...)
+			if err := cmdDownload(down); err == nil {
+				t.Errorf("cmdDownload(%v) = nil error, want a validation error", down)
+			}
+		})
+	}
+}
+
+// jsonExecEnvelope mirrors the --json document for exec.
+type jsonExecEnvelope struct {
+	OK          bool                  `json:"ok"`
+	Error       string                `json:"error"`
+	ErrorKind   string                `json:"error_kind"`
+	Diagnostics *types.DiagnosticInfo `json:"diagnostics"`
+	Result      *types.ExecResult     `json:"result"`
+}
+
+func TestCmdExecJSONFailureIsStructuredAndSilent(t *testing.T) {
+	withTempConfigDir(t)
+	port := closedPort(t)
+	storeServer(t, "web", "127.0.0.1", port, "deploy")
+
+	var cmdErr error
+	stdout, stderr := captureBoth(t, func() {
+		cmdErr = cmdExec([]string{"--server", "web", "--command", "uptime", "--json", "--connect-timeout", "2"})
+	})
+
+	if cmdErr == nil {
+		t.Fatal("expected the refused connection to fail")
+	}
+	if !IsReported(cmdErr) {
+		t.Error("a --json failure is already printed as JSON; the error must be marked as reported")
+	}
+	if stderr != "" {
+		t.Errorf("stderr = %q, want empty (no unstructured text next to the JSON document)", stderr)
+	}
+
+	var env jsonExecEnvelope
+	if err := json.Unmarshal([]byte(stdout), &env); err != nil {
+		t.Fatalf("stdout is not a single JSON document: %v\n%s", err, stdout)
+	}
+	if env.OK {
+		t.Error("ok = true for a failed exec")
+	}
+	if env.Error == "" {
+		t.Error("error is empty for a failed exec")
+	}
+	if env.ErrorKind == "" {
+		t.Error("error_kind is empty for a failed exec")
+	}
+	if env.Result == nil || env.Result.ServerID != "web" || env.Result.Command != "uptime" {
+		t.Errorf("result = %+v, want the exec identity fields", env.Result)
+	}
+}
+
+func TestCmdExecPlainFailureIsNotPrintedTwice(t *testing.T) {
+	withTempConfigDir(t)
+	port := closedPort(t)
+	storeServer(t, "web", "127.0.0.1", port, "deploy")
+
+	var cmdErr error
+	_, stderr := captureBoth(t, func() {
+		cmdErr = cmdExec([]string{"--server", "web", "--command", "uptime", "--connect-timeout", "2"})
+	})
+
+	if cmdErr == nil {
+		t.Fatal("expected the refused connection to fail")
+	}
+	if IsReported(cmdErr) {
+		t.Error("plain text exec failures must be left for main.go to print exactly once")
+	}
+	if stderr != "" {
+		t.Errorf("stderr = %q, want empty here; main.go prints the error once", stderr)
+	}
+}
+
+func TestCmdExecJSONUnknownServerIsJSON(t *testing.T) {
+	withTempConfigDir(t)
+
+	var cmdErr error
+	stdout, stderr := captureBoth(t, func() {
+		cmdErr = cmdExec([]string{"--server", "ghost", "--command", "uptime", "--json"})
+	})
+
+	if cmdErr == nil {
+		t.Fatal("expected an error for an unknown server")
+	}
+	if !IsReported(cmdErr) {
+		t.Error("a --json failure must be marked as reported")
+	}
+	if stderr != "" {
+		t.Errorf("stderr = %q, want empty in --json mode", stderr)
+	}
+
+	var env struct {
+		OK        bool   `json:"ok"`
+		Error     string `json:"error"`
+		ErrorKind string `json:"error_kind"`
+	}
+	if err := json.Unmarshal([]byte(stdout), &env); err != nil {
+		t.Fatalf("stdout is not a single JSON document: %v\n%s", err, stdout)
+	}
+	if env.OK || !strings.Contains(env.Error, "ghost") {
+		t.Errorf("envelope = %+v, want ok=false and the unknown server id", env)
+	}
+	if env.ErrorKind != string(types.ErrKindConfigInvalid) {
+		t.Errorf("error_kind = %q, want %q", env.ErrorKind, types.ErrKindConfigInvalid)
+	}
+}
+
+func TestCmdExecVerboseWritesTimingsToStderr(t *testing.T) {
+	withTempConfigDir(t)
+	port := closedPort(t)
+	storeServer(t, "web", "127.0.0.1", port, "deploy")
+
+	var cmdErr error
+	stdout, stderr := captureBoth(t, func() {
+		cmdErr = cmdExec([]string{"--server", "web", "--command", "uptime", "--verbose", "--connect-timeout", "2"})
+	})
+
+	if cmdErr == nil {
+		t.Fatal("expected the refused connection to fail")
+	}
+	if stdout != "" {
+		t.Errorf("stdout = %q, want empty; diagnostics must never pollute command stdout", stdout)
+	}
+	for _, want := range []string{"[ssh-skill] exec", "stage=", "dial=", "total=", "retries=", "error_kind="} {
+		if !strings.Contains(stderr, want) {
+			t.Errorf("verbose stderr = %q, want it to contain %q", stderr, want)
+		}
+	}
+	if strings.Count(stderr, "[ssh-skill]") != 1 {
+		t.Errorf("verbose stderr = %q, want exactly one diagnostics line", stderr)
+	}
+}
+
+func TestCmdTestFailurePrintedOnce(t *testing.T) {
+	withTempConfigDir(t)
+	port := closedPort(t)
+	storeServer(t, "db", "127.0.0.1", port, "deploy")
+
+	var cmdErr error
+	stdout, stderr := captureBoth(t, func() {
+		cmdErr = cmdTest([]string{"--server", "db", "--connect-timeout", "2", "--verbose"})
+	})
+
+	if cmdErr == nil {
+		t.Fatal("expected the refused connection to fail")
+	}
+	if !IsReported(cmdErr) {
+		t.Error("cmdTest already printed the FAILED line; the error must be marked as reported")
+	}
+	if stdout != "" {
+		t.Errorf("stdout = %q, want empty on failure", stdout)
+	}
+	if got := strings.Count(stderr, "FAILED"); got != 1 {
+		t.Errorf("stderr contains %d FAILED lines, want exactly 1:\n%s", got, stderr)
+	}
+	if !strings.Contains(stderr, "deploy@127.0.0.1:") {
+		t.Errorf("stderr = %q, want the user@host:port target", stderr)
+	}
+}
+
+func TestCmdTestJSONFailureIsStructuredAndSilent(t *testing.T) {
+	withTempConfigDir(t)
+	port := closedPort(t)
+	storeServer(t, "db", "127.0.0.1", port, "deploy")
+
+	var cmdErr error
+	stdout, stderr := captureBoth(t, func() {
+		cmdErr = cmdTest([]string{"--server", "db", "--json", "--connect-timeout", "2"})
+	})
+
+	if cmdErr == nil {
+		t.Fatal("expected the refused connection to fail")
+	}
+	if !IsReported(cmdErr) {
+		t.Error("a --json failure must be marked as reported")
+	}
+	if stderr != "" {
+		t.Errorf("stderr = %q, want the FAILED line suppressed in --json mode", stderr)
+	}
+
+	var env struct {
+		OK        bool              `json:"ok"`
+		Error     string            `json:"error"`
+		ErrorKind string            `json:"error_kind"`
+		Result    *types.TestResult `json:"result"`
+	}
+	if err := json.Unmarshal([]byte(stdout), &env); err != nil {
+		t.Fatalf("stdout is not a single JSON document: %v\n%s", err, stdout)
+	}
+	if env.OK || env.Error == "" || env.ErrorKind == "" {
+		t.Errorf("envelope = %+v, want ok=false with an error and kind", env)
+	}
+	if env.Result == nil || env.Result.ServerID != "db" || env.Result.Port != port {
+		t.Errorf("result = %+v, want the tested server", env.Result)
+	}
+}
+
+func TestAuditEntriesCoverAllCommands(t *testing.T) {
+	withTempConfigDir(t)
+	port := closedPort(t)
+	storeServer(t, "web", "127.0.0.1", port, "deploy")
+
+	local := filepath.Join(t.TempDir(), "payload.txt")
+	if err := os.WriteFile(local, []byte("payload"), 0o600); err != nil {
+		t.Fatalf("write local file: %v", err)
+	}
+
+	captureBoth(t, func() {
+		_ = cmdExec([]string{"--server", "web", "--command", "uptime", "--json", "--connect-timeout", "2"})
+		_ = cmdTest([]string{"--server", "web", "--json", "--connect-timeout", "2"})
+		_ = cmdUpload([]string{"--server", "web", "--local", local, "--remote", "/tmp/payload.txt", "--json", "--connect-timeout", "2"})
+		_ = cmdDownload([]string{"--server", "web", "--remote", "/tmp/payload.txt", "--local", filepath.Join(t.TempDir(), "payload.txt"), "--json", "--connect-timeout", "2"})
+	})
+
+	byAction := map[string]types.AuditEntry{}
+	for _, entry := range readAuditEntries(t) {
+		byAction[entry.Action] = entry
+	}
+
+	wantHost := hostPort("127.0.0.1", port)
+	for _, action := range []string{"exec", "test", "upload", "download"} {
+		entry, ok := byAction[action]
+		if !ok {
+			t.Fatalf("no audit entry for action %q (got %v)", action, byAction)
+		}
+		if entry.ServerID != "web" {
+			t.Errorf("%s audit server_id = %q, want web", action, entry.ServerID)
+		}
+		if entry.ServerHost != wantHost {
+			t.Errorf("%s audit server_host = %q, want %q", action, entry.ServerHost, wantHost)
+		}
+		if entry.ErrorKind == "" {
+			t.Errorf("%s audit error_kind is empty for a failed operation", action)
+		}
+		if entry.Timestamp == "" {
+			t.Errorf("%s audit timestamp is empty", action)
+		}
+	}
+
+	if got := byAction["exec"].Command; got != "uptime" {
+		t.Errorf("exec audit command = %q, want uptime", got)
+	}
+	if got := byAction["exec"].RetryCount; got != 0 {
+		t.Errorf("exec audit retry_count = %d, want 0 (a refused connection is not retried)", got)
+	}
+	if got := byAction["upload"].Path; got != "/tmp/payload.txt" {
+		t.Errorf("upload audit path = %q, want /tmp/payload.txt", got)
+	}
+	if got := byAction["download"].Path; got != "/tmp/payload.txt" {
+		t.Errorf("download audit path = %q, want /tmp/payload.txt", got)
+	}
+}
+
+func TestReportExecSuccessJSONAndVerbose(t *testing.T) {
+	result := &types.ExecResult{
+		ServerID:   "web",
+		Command:    "uptime",
+		Stdout:     "up 3 days\n",
+		ExitCode:   0,
+		DurationMs: 12,
+		Diagnostics: &types.DiagnosticInfo{
+			Stage:   "completed",
+			Timings: types.StageTimings{DialMs: 1, KexMs: 2, AuthMs: 3, SessionMs: 4, TotalMs: 12},
+		},
+	}
+
+	var stdout, stderr bytes.Buffer
+	if err := reportExec(&stdout, &stderr, result, nil, outputOptions{JSON: true}); err != nil {
+		t.Fatalf("reportExec JSON: %v", err)
+	}
+	var env struct {
+		OK     bool              `json:"ok"`
+		Result *types.ExecResult `json:"result"`
+	}
+	if err := json.Unmarshal(stdout.Bytes(), &env); err != nil {
+		t.Fatalf("stdout is not JSON: %v\n%s", err, stdout.String())
+	}
+	if !env.OK {
+		t.Error("ok = false for a successful exec")
+	}
+	if env.Result == nil || env.Result.Stdout != "up 3 days\n" {
+		t.Errorf("result = %+v, want the captured stdout", env.Result)
+	}
+	if stderr.Len() != 0 {
+		t.Errorf("stderr = %q, want empty in --json mode", stderr.String())
+	}
+
+	stdout.Reset()
+	stderr.Reset()
+	if err := reportExec(&stdout, &stderr, result, nil, outputOptions{Verbose: true}); err != nil {
+		t.Fatalf("reportExec verbose: %v", err)
+	}
+	if stdout.String() != "up 3 days\n" {
+		t.Errorf("stdout = %q, want only the remote output", stdout.String())
+	}
+	for _, want := range []string{"stage=completed", "dial=1ms", "session=4ms", "total=12ms", "retries=0"} {
+		if !strings.Contains(stderr.String(), want) {
+			t.Errorf("verbose stderr = %q, want it to contain %q", stderr.String(), want)
+		}
+	}
+}
+
+func TestReportTestSuccessTextWithIPv6(t *testing.T) {
+	result := &types.TestResult{ServerID: "v6", Host: "::1", Port: 2222, User: "deploy", OK: true, DurationMs: 9}
+
+	var stdout, stderr bytes.Buffer
+	if err := reportTest(&stdout, &stderr, result, nil, outputOptions{}); err != nil {
+		t.Fatalf("reportTest: %v", err)
+	}
+	if !strings.Contains(stdout.String(), "deploy@[::1]:2222") {
+		t.Errorf("stdout = %q, want the bracketed IPv6 target", stdout.String())
+	}
+	if !strings.Contains(stdout.String(), "OK — 9ms") {
+		t.Errorf("stdout = %q, want the OK line with the duration", stdout.String())
+	}
+	if stderr.Len() != 0 {
+		t.Errorf("stderr = %q, want empty on success", stderr.String())
+	}
+
+	stdout.Reset()
+	stderr.Reset()
+	if err := reportTest(&stdout, &stderr, result, nil, outputOptions{JSON: true}); err != nil {
+		t.Fatalf("reportTest JSON: %v", err)
+	}
+	var env struct {
+		OK     bool              `json:"ok"`
+		Result *types.TestResult `json:"result"`
+	}
+	if err := json.Unmarshal(stdout.Bytes(), &env); err != nil {
+		t.Fatalf("stdout is not JSON: %v\n%s", err, stdout.String())
+	}
+	if !env.OK || env.Result == nil || env.Result.Host != "::1" || env.Result.Port != 2222 {
+		t.Errorf("envelope = %+v, want the successful IPv6 test result", env)
+	}
+	if stderr.Len() != 0 {
+		t.Errorf("stderr = %q, want empty in --json mode", stderr.String())
+	}
+}
+
+func TestReportTransferJSONSuccessAndFailure(t *testing.T) {
+	ok := &types.FileTransferResult{
+		ServerID:   "web",
+		Path:       "/tmp/payload.txt",
+		SizeBytes:  7,
+		DurationMs: 5,
+		Diagnostics: &types.DiagnosticInfo{
+			Stage:   "completed",
+			Timings: types.StageTimings{SessionMs: 4, TotalMs: 5},
+		},
+	}
+
+	var stdout, stderr bytes.Buffer
+	if err := reportTransfer(&stdout, &stderr, "upload", "Uploaded 7 bytes to web:/tmp/payload.txt (5ms)", ok, nil, outputOptions{}); err != nil {
+		t.Fatalf("reportTransfer text: %v", err)
+	}
+	if !strings.Contains(stdout.String(), "Uploaded 7 bytes to web:/tmp/payload.txt (5ms)") {
+		t.Errorf("stdout = %q, want the completion line", stdout.String())
+	}
+
+	stdout.Reset()
+	stderr.Reset()
+	if err := reportTransfer(&stdout, &stderr, "upload", "unused", ok, nil, outputOptions{JSON: true}); err != nil {
+		t.Fatalf("reportTransfer JSON: %v", err)
+	}
+	var env struct {
+		OK     bool                      `json:"ok"`
+		Result *types.FileTransferResult `json:"result"`
+	}
+	if err := json.Unmarshal(stdout.Bytes(), &env); err != nil {
+		t.Fatalf("stdout is not JSON: %v\n%s", err, stdout.String())
+	}
+	if !env.OK || env.Result == nil || env.Result.SizeBytes != 7 {
+		t.Errorf("envelope = %+v, want a successful transfer result", env)
+	}
+
+	failure := &types.FileTransferResult{
+		ServerID:    "web",
+		Path:        "/tmp/payload.txt",
+		Diagnostics: &types.DiagnosticInfo{Stage: "transfer", ErrorKind: types.ErrKindNetworkDisconnected, ErrorMessage: "boom", RetryCount: 2},
+	}
+	stdout.Reset()
+	stderr.Reset()
+	transferErr := os.ErrDeadlineExceeded
+	gotErr := reportTransfer(&stdout, &stderr, "download", "unused", failure, transferErr, outputOptions{JSON: true})
+	if gotErr == nil || !IsReported(gotErr) {
+		t.Errorf("reportTransfer JSON failure = %v, want a reported error", gotErr)
+	}
+	if stderr.Len() != 0 {
+		t.Errorf("stderr = %q, want empty in --json mode", stderr.String())
+	}
+	var failEnv struct {
+		OK        bool                      `json:"ok"`
+		Error     string                    `json:"error"`
+		ErrorKind string                    `json:"error_kind"`
+		Diag      *types.DiagnosticInfo     `json:"diagnostics"`
+		Result    *types.FileTransferResult `json:"result"`
+	}
+	if err := json.Unmarshal(stdout.Bytes(), &failEnv); err != nil {
+		t.Fatalf("stdout is not JSON: %v\n%s", err, stdout.String())
+	}
+	if failEnv.OK || failEnv.Error == "" {
+		t.Errorf("envelope = %+v, want a failure with an error message", failEnv)
+	}
+	if failEnv.ErrorKind != string(types.ErrKindNetworkDisconnected) {
+		t.Errorf("error_kind = %q, want %q", failEnv.ErrorKind, types.ErrKindNetworkDisconnected)
+	}
+	if failEnv.Diag == nil || failEnv.Diag.RetryCount != 2 {
+		t.Errorf("diagnostics = %+v, want the transfer retry count", failEnv.Diag)
+	}
+
+	// Verbose text mode reports timings but still returns the error for main.go.
+	stdout.Reset()
+	stderr.Reset()
+	gotErr = reportTransfer(&stdout, &stderr, "download", "unused", ok, nil, outputOptions{Verbose: true})
+	if gotErr != nil {
+		t.Fatalf("reportTransfer verbose success: %v", gotErr)
+	}
+	if !strings.Contains(stderr.String(), "[ssh-skill] download") || !strings.Contains(stderr.String(), "total=5ms") {
+		t.Errorf("verbose stderr = %q, want the download timings line", stderr.String())
 	}
 }

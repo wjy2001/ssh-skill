@@ -3,6 +3,7 @@
 package cli
 
 import (
+	"errors"
 	"fmt"
 	"os"
 
@@ -25,11 +26,48 @@ func SetVersion(v string) {
 
 // App holds the runtime state shared across all subcommands.
 type App struct {
-	Vault      *types.Vault
-	VaultKey   []byte
-	VaultPath  string
-	AuditLog   *audit.Logger
-	ConfigDir  string
+	Vault     *types.Vault
+	VaultKey  []byte
+	VaultPath string
+	AuditLog  *audit.Logger
+	ConfigDir string
+}
+
+// ReportedError wraps a failure whose message a subcommand has already printed
+// in its own format (a "FAILED:" line, a usage hint, or a --json document).
+// main.go exits non-zero without printing it a second time.
+type ReportedError struct {
+	err error
+}
+
+func (e *ReportedError) Error() string { return e.err.Error() }
+
+func (e *ReportedError) Unwrap() error { return e.err }
+
+// reported marks err as already shown to the user.
+func reported(err error) error {
+	if err == nil {
+		return nil
+	}
+	return &ReportedError{err: err}
+}
+
+// IsReported reports whether err was already printed by the subcommand.
+func IsReported(err error) bool {
+	var target *ReportedError
+	return errors.As(err, &target)
+}
+
+// logAudit appends the entry to the audit log as a best-effort side effect. A
+// write failure only warns outside --json mode, where stderr must stay free of
+// unstructured text.
+func (a *App) logAudit(entry *types.AuditEntry, quiet bool) {
+	if a == nil || a.AuditLog == nil || entry == nil {
+		return
+	}
+	if err := a.AuditLog.Log(entry); err != nil && !quiet {
+		fmt.Fprintf(os.Stderr, "warning: audit log write failed: %v\n", err)
+	}
 }
 
 // Load initializes the application state: config directory, vault key, vault data.
@@ -118,7 +156,6 @@ func Run(args []string) error {
 		printUsage()
 		return nil
 	default:
-		fmt.Fprintf(os.Stderr, "Unknown command: %s\n", cmd)
 		printUsage()
 		return fmt.Errorf("unknown command: %s", cmd)
 	}
