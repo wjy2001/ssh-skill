@@ -1,7 +1,6 @@
 package cli
 
 import (
-	"flag"
 	"fmt"
 	"os"
 
@@ -9,7 +8,7 @@ import (
 )
 
 func cmdAdd(args []string) error {
-	fs := flag.NewFlagSet("add", flag.ExitOnError)
+	fs := newFlagSet("add")
 	id := fs.String("id", "", "Server identifier (e.g., prod-web)")
 	name := fs.String("name", "", "Human-readable name")
 	host := fs.String("host", "", "Hostname or IP address")
@@ -18,11 +17,18 @@ func cmdAdd(args []string) error {
 	authType := fs.String("auth-type", "", "Authentication type: password, key, or agent")
 	password := fs.String("password", "", "SSH password (will be encrypted in vault)")
 	keyPath := fs.String("key-path", "", "Path to SSH private key file")
-	fs.Parse(args)
+	const usage = "add --id <id> --host <host> --auth-type <type> [flags]"
+	help, err := parseSubcommandFlags(fs, usage, args)
+	if err != nil {
+		return err
+	}
+	if help {
+		return nil
+	}
 
 	if *id == "" || *host == "" || *authType == "" {
 		fmt.Fprintln(os.Stderr, "Required flags: --id, --host, --auth-type")
-		fs.Usage()
+		fmt.Fprint(os.Stderr, usageText(fs, usage))
 		return fmt.Errorf("missing required flags")
 	}
 

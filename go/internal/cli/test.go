@@ -2,7 +2,6 @@ package cli
 
 import (
 	"context"
-	"flag"
 	"fmt"
 	"os"
 	"time"
@@ -12,13 +11,20 @@ import (
 )
 
 func cmdTest(args []string) error {
-	fs := flag.NewFlagSet("test", flag.ExitOnError)
+	fs := newFlagSet("test")
 	serverID := fs.String("server", "", "Server identifier")
 	connectTimeoutSec := fs.Int("connect-timeout", 30, "Connection timeout in seconds")
 	timeoutSec := fs.Int("timeout", 0, "Total timeout in seconds (0 = only the connection timeout applies)")
 	verbose := fs.Bool("verbose", false, "Print stage timings and retries to stderr")
 	jsonOut := fs.Bool("json", false, "Print a single JSON object to stdout")
-	fs.Parse(args)
+	const usage = "test --server <id> [flags]"
+	help, err := parseSubcommandFlags(fs, usage, args)
+	if err != nil {
+		return err
+	}
+	if help {
+		return nil
+	}
 
 	if *serverID == "" {
 		return fmt.Errorf("missing required flag: --server")

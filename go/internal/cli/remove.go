@@ -1,18 +1,25 @@
 package cli
 
 import (
-	"flag"
 	"fmt"
 	"os"
 )
 
 func cmdRemove(args []string) error {
-	fs := flag.NewFlagSet("remove", flag.ExitOnError)
+	fs := newFlagSet("remove")
 	id := fs.String("id", "", "Server identifier to remove")
-	fs.Parse(args)
+	const usage = "remove --id <id>"
+	help, err := parseSubcommandFlags(fs, usage, args)
+	if err != nil {
+		return err
+	}
+	if help {
+		return nil
+	}
 
 	if *id == "" {
 		fmt.Fprintln(os.Stderr, "Required flag: --id")
+		fmt.Fprint(os.Stderr, usageText(fs, usage))
 		return fmt.Errorf("missing --id")
 	}
 

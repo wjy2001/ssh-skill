@@ -5,8 +5,13 @@ import (
 )
 
 func cmdList(args []string) error {
-	if err := parseFlags(args); err != nil {
+	fs := newFlagSet("list")
+	help, err := parseSubcommandFlags(fs, "list", args)
+	if err != nil {
 		return err
+	}
+	if help {
+		return nil
 	}
 
 	app, err := Load()
@@ -30,15 +35,5 @@ func cmdList(args []string) error {
 		fmt.Printf("%-20s %-30s %-25s %-10s\n", s.ID, fmt.Sprintf("%s:%d", s.Host, s.Port), s.Name, authDisplay)
 	}
 
-	return nil
-}
-
-// parseFlags is a simple helper that rejects unexpected flags from args.
-func parseFlags(args []string) error {
-	for _, a := range args {
-		if a == "--help" || a == "-h" {
-			return fmt.Errorf("help requested")
-		}
-	}
 	return nil
 }

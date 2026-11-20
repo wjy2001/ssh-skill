@@ -6,8 +6,10 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"ssh-skill/internal/ssh"
 	"ssh-skill/internal/types"
@@ -837,5 +839,275 @@ func TestReportTransferJSONSuccessAndFailure(t *testing.T) {
 	}
 	if !strings.Contains(stderr.String(), "[ssh-skill] download") || !strings.Contains(stderr.String(), "total=5ms") {
 		t.Errorf("verbose stderr = %q, want the download timings line", stderr.String())
+	}
+}
+
+// ===========================================================================
+// U4 CLI flag-parsing tests: -h/--help is always a read-only dry run, and an
+// unknown flag or stray positional argument never reaches the command body.
+// Regression: "vault init --help" used to run the real initialization.
+// ===========================================================================
+
+// fileState is a vault file's raw bytes plus mtime, so a test can prove a
+// command neither rewrote nor touched it.
+type fileState struct {
+	data []byte
+	mod  time.Time
+}
+
+func snapshotFile(t *testing.T, path string) fileState {
+	t.Helper()
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read %s: %v", path, err)
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatalf("stat %s: %v", path, err)
+	}
+	return fileState{data: data, mod: info.ModTime()}
+}
+
+func assertUnchanged(t *testing.T, path string, want fileState) {
+	t.Helper()
+	got := snapshotFile(t, path)
+	if !bytes.Equal(got.data, want.data) {
+		t.Errorf("%s content changed (%d bytes -> %d bytes)", path, len(want.data), len(got.data))
+	}
+	if !got.mod.Equal(want.mod) {
+		t.Errorf("%s mtime changed: %v -> %v", path, want.mod, got.mod)
+	}
+}
+
+// assertDirEmpty proves a command did not create the config dir, the vault key,
+// the vault file or the audit log.
+func assertDirEmpty(t *testing.T, dir string) {
+	t.Helper()
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatalf("read dir %s: %v", dir, err)
+	}
+	if len(entries) == 0 {
+		return
+	}
+	names := make([]string, 0, len(entries))
+	for _, entry := range entries {
+		names = append(names, entry.Name())
+	}
+	t.Errorf("command touched the config dir, found: %s", strings.Join(names, ", "))
+}
+
+// seedVaultWithMixedAuth stores a password server, a key server and a
+// bastion-backed server, covering every field an idempotent init must keep.
+func seedVaultWithMixedAuth(t *testing.T) []types.ServerConfig {
+	t.Helper()
+	app, err := Load()
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	password, err := encryptField(app.VaultKey, "s3cret-pass")
+	if err != nil {
+		t.Fatalf("encrypt password: %v", err)
+	}
+	bastionPassword, err := encryptField(app.VaultKey, "jump-pass")
+	if err != nil {
+		t.Fatalf("encrypt bastion password: %v", err)
+	}
+	servers := []types.ServerConfig{
+		{
+			ID: "pw", Name: "Password host", Host: "10.0.0.1", Port: 22, User: "deploy",
+			Auth: types.AuthConfig{Method: types.AuthPassword, EncryptedPassword: password},
+			Tags: []string{"prod", "web"},
+		},
+		{
+			ID: "keyed", Name: "Key host", Host: "10.0.0.2", Port: 2222, User: "ops",
+			Auth: types.AuthConfig{Method: types.AuthKey, PrivateKeyPath: "~/.ssh/id_ed25519"},
+		},
+		{
+			ID: "jumped", Name: "Via bastion", Host: "10.0.0.3", Port: 22, User: "app",
+			Auth: types.AuthConfig{Method: types.AuthAgent},
+			Bastion: &types.BastionConfig{
+				Host: "10.0.0.9", Port: 2200, User: "jump",
+				Auth: types.AuthConfig{Method: types.AuthPassword, EncryptedPassword: bastionPassword},
+			},
+		},
+	}
+	app.Vault.Servers = servers
+	if err := app.Save(); err != nil {
+		t.Fatalf("Save: %v", err)
+	}
+	return servers
+}
+
+func TestVaultInitHelpLeavesExistingVaultUntouched(t *testing.T) {
+	dir := withTempConfigDir(t)
+	seedVaultWithMixedAuth(t)
+
+	vaultPath := filepath.Join(dir, "servers.json.age")
+	keyPath := filepath.Join(dir, ".vault-key")
+	// A fixed past mtime makes a rewrite visible even on coarse filesystems.
+	stamp := time.Now().Add(-time.Hour).Truncate(time.Second)
+	for _, path := range []string{vaultPath, keyPath} {
+		if err := os.Chtimes(path, stamp, stamp); err != nil {
+			t.Fatalf("chtimes %s: %v", path, err)
+		}
+	}
+	wantVault := snapshotFile(t, vaultPath)
+	wantKey := snapshotFile(t, keyPath)
+
+	cases := [][]string{
+		{"init", "--help"},
+		{"init", "-h"},
+		{"--help"},
+		{"-h"},
+		{"help"},
+	}
+	for _, args := range cases {
+		args := args
+		t.Run(strings.Join(args, " "), func(t *testing.T) {
+			out := captureStdout(t, func() {
+				if err := cmdVault(args); err != nil {
+					t.Fatalf("cmdVault(%v) = %v, want nil so the process exits 0", args, err)
+				}
+			})
+			if !strings.Contains(out, "Usage: ssh-skill vault") {
+				t.Errorf("help output = %q, want a usage line", out)
+			}
+			assertUnchanged(t, vaultPath, wantVault)
+			assertUnchanged(t, keyPath, wantKey)
+		})
+	}
+}
+
+func TestRunVaultInitHelpCreatesNothing(t *testing.T) {
+	dir := withTempConfigDir(t)
+
+	out := captureStdout(t, func() {
+		if err := Run([]string{"ssh-skill", "vault", "init", "--help"}); err != nil {
+			t.Fatalf("Run(vault init --help) = %v, want nil so the process exits 0", err)
+		}
+	})
+	if !strings.Contains(out, "Usage: ssh-skill vault init") {
+		t.Errorf("help output = %q, want the init usage line", out)
+	}
+	assertDirEmpty(t, dir)
+}
+
+func TestVaultInitIdempotentPreservesEncryptedFields(t *testing.T) {
+	dir := withTempConfigDir(t)
+	wantServers := seedVaultWithMixedAuth(t)
+	keyPath := filepath.Join(dir, ".vault-key")
+	wantKey := snapshotFile(t, keyPath)
+
+	out := captureStdout(t, func() {
+		if err := cmdVault([]string{"init"}); err != nil {
+			t.Fatalf("repeated vault init: %v", err)
+		}
+	})
+	if !strings.Contains(out, "Servers:          3") {
+		t.Errorf("init output = %q, want it to report the three kept servers", out)
+	}
+
+	if got := snapshotFile(t, keyPath); !bytes.Equal(got.data, wantKey.data) {
+		t.Fatal("vault init rotated the vault key; an idempotent init must reuse it")
+	}
+
+	app, err := Load()
+	if err != nil {
+		t.Fatalf("reload after idempotent init: %v", err)
+	}
+	if !reflect.DeepEqual(app.Vault.Servers, wantServers) {
+		t.Fatalf("servers changed by an idempotent init:\n got %+v\nwant %+v", app.Vault.Servers, wantServers)
+	}
+
+	plain, err := decryptField(app.VaultKey, app.Vault.Servers[0].Auth.EncryptedPassword)
+	if err != nil {
+		t.Fatalf("decrypt stored password: %v", err)
+	}
+	if plain != "s3cret-pass" {
+		t.Errorf("stored password = %q, want s3cret-pass", plain)
+	}
+	plain, err = decryptField(app.VaultKey, app.Vault.Servers[2].Bastion.Auth.EncryptedPassword)
+	if err != nil {
+		t.Fatalf("decrypt stored bastion password: %v", err)
+	}
+	if plain != "jump-pass" {
+		t.Errorf("stored bastion password = %q, want jump-pass", plain)
+	}
+}
+
+func TestVaultInitRejectsUnknownArguments(t *testing.T) {
+	freshDir := withTempConfigDir(t)
+	for _, args := range [][]string{
+		{"init", "--bogus"},
+		{"init", "-x"},
+		{"init", "extra"},
+		{"--bogus"},
+	} {
+		if err := cmdVault(args); err == nil {
+			t.Errorf("cmdVault(%v) = nil, want an error", args)
+		}
+	}
+	assertDirEmpty(t, freshDir)
+
+	dir := withTempConfigDir(t)
+	seedVaultWithMixedAuth(t)
+	vaultPath := filepath.Join(dir, "servers.json.age")
+	wantVault := snapshotFile(t, vaultPath)
+	for _, args := range [][]string{
+		{"init", "--bogus"},
+		{"init", "extra"},
+	} {
+		if err := cmdVault(args); err == nil {
+			t.Errorf("cmdVault(%v) = nil, want an error", args)
+		}
+		assertUnchanged(t, vaultPath, wantVault)
+	}
+}
+
+func TestSubcommandHelpAndUnknownFlagsDoNotExecute(t *testing.T) {
+	cases := []struct {
+		name string
+		run  func([]string) error
+	}{
+		{"list", cmdList},
+		{"add", cmdAdd},
+		{"remove", cmdRemove},
+		{"exec", cmdExec},
+		{"upload", cmdUpload},
+		{"download", cmdDownload},
+		{"test", cmdTest},
+	}
+	for _, tc := range cases {
+		tc := tc
+		t.Run(tc.name+" help", func(t *testing.T) {
+			dir := withTempConfigDir(t)
+			out := captureStdout(t, func() {
+				if err := tc.run([]string{"--help"}); err != nil {
+					t.Fatalf("%s --help = %v, want nil so the process exits 0", tc.name, err)
+				}
+			})
+			if !strings.Contains(out, "Usage: ssh-skill "+tc.name) {
+				t.Errorf("%s --help output = %q, want a usage line", tc.name, out)
+			}
+			if !strings.Contains(out, "--help") {
+				t.Errorf("%s --help output = %q, want the help flag listed", tc.name, out)
+			}
+			assertDirEmpty(t, dir)
+		})
+		t.Run(tc.name+" unknown flag", func(t *testing.T) {
+			dir := withTempConfigDir(t)
+			if err := tc.run([]string{"--bogus"}); err == nil {
+				t.Fatalf("%s --bogus = nil, want an error", tc.name)
+			}
+			assertDirEmpty(t, dir)
+		})
+		t.Run(tc.name+" stray argument", func(t *testing.T) {
+			dir := withTempConfigDir(t)
+			if err := tc.run([]string{"stray"}); err == nil {
+				t.Fatalf("%s stray = nil, want an error", tc.name)
+			}
+			assertDirEmpty(t, dir)
+		})
 	}
 }

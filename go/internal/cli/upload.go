@@ -2,7 +2,6 @@ package cli
 
 import (
 	"context"
-	"flag"
 	"fmt"
 	"os"
 	"time"
@@ -33,12 +32,19 @@ func cmdUpload(args []string) error {
 // pipeline shared by upload and download. transfer maps (local, remote) onto
 // the direction-specific entry point.
 func runTransferCommand(args []string, cmd transferCommand) error {
-	fs := flag.NewFlagSet(cmd.action, flag.ExitOnError)
+	fs := newFlagSet(cmd.action)
 	serverID := fs.String("server", "", "Server identifier")
 	localPath := fs.String("local", "", "Local file path")
 	remotePath := fs.String("remote", "", "Remote file path")
 	flags := bindTransferFlags(fs)
-	fs.Parse(args)
+	usage := cmd.action + " --server <id> --local <path> --remote <path> [flags]"
+	help, err := parseSubcommandFlags(fs, usage, args)
+	if err != nil {
+		return err
+	}
+	if help {
+		return nil
+	}
 
 	if *serverID == "" || *localPath == "" || *remotePath == "" {
 		return fmt.Errorf("missing required flags: --server, --local and --remote are required")

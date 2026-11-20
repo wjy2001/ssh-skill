@@ -1,11 +1,14 @@
 package cli
 
 import (
+	"bytes"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
 	"net"
+	"os"
 	"strconv"
 	"time"
 
@@ -68,6 +71,46 @@ func decryptAuth(vaultKey []byte, auth *types.AuthConfig) error {
 // bracketed so "::1" never renders as the ambiguous "::1:22".
 func hostPort(host string, port int) string {
 	return net.JoinHostPort(host, strconv.Itoa(port))
+}
+
+// newFlagSet returns a subcommand FlagSet that never exits the process: help
+// and parse errors are reported through parseSubcommandFlags, so a mistyped
+// command can be unit-tested and can never fall through to a write.
+func newFlagSet(name string) *flag.FlagSet {
+	fs := flag.NewFlagSet(name, flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	return fs
+}
+
+// usageText renders the usage header, every registered flag and the implicit
+// help flag.
+func usageText(fs *flag.FlagSet, usage string) string {
+	var buf bytes.Buffer
+	fmt.Fprintf(&buf, "Usage: ssh-skill %s\n\nFlags:\n", usage)
+	fs.SetOutput(&buf)
+	fs.PrintDefaults()
+	fs.SetOutput(io.Discard)
+	buf.WriteString("  -h, --help\n    \tshow this help and exit\n")
+	return buf.String()
+}
+
+// parseSubcommandFlags parses one subcommand's args. help reports that usage
+// was printed to stdout, so the caller returns nil without touching the vault,
+// the network or the audit log. Unknown flags and leftover positional
+// arguments are errors: "vault init --help" and "vault init --typo" must never
+// initialize anything.
+func parseSubcommandFlags(fs *flag.FlagSet, usage string, args []string) (help bool, err error) {
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			fmt.Fprint(os.Stdout, usageText(fs, usage))
+			return true, nil
+		}
+		return false, fmt.Errorf("%v (see 'ssh-skill %s --help')", err, fs.Name())
+	}
+	if fs.NArg() > 0 {
+		return false, fmt.Errorf("unexpected argument %q (see 'ssh-skill %s --help')", fs.Arg(0), fs.Name())
+	}
+	return false, nil
 }
 
 // outputOptions carries the flags that change how a command reports results.

@@ -2,7 +2,6 @@ package cli
 
 import (
 	"context"
-	"flag"
 	"fmt"
 	"os"
 	"time"
@@ -12,14 +11,21 @@ import (
 )
 
 func cmdExec(args []string) error {
-	fs := flag.NewFlagSet("exec", flag.ExitOnError)
+	fs := newFlagSet("exec")
 	serverID := fs.String("server", "", "Server identifier")
 	command := fs.String("command", "", "Command to execute")
 	timeoutSec := fs.Int("timeout", 30, "Total command timeout in seconds (0 = no session timeout)")
 	connectTimeoutSec := fs.Int("connect-timeout", 30, "Connection timeout in seconds")
 	verbose := fs.Bool("verbose", false, "Print stage timings and retries to stderr")
 	jsonOut := fs.Bool("json", false, "Print a single JSON object to stdout")
-	fs.Parse(args)
+	const usage = "exec --server <id> --command <cmd> [flags]"
+	help, err := parseSubcommandFlags(fs, usage, args)
+	if err != nil {
+		return err
+	}
+	if help {
+		return nil
+	}
 
 	if *serverID == "" || *command == "" {
 		return fmt.Errorf("missing required flags: --server and --command are required")
