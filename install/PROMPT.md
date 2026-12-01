@@ -10,13 +10,18 @@
 把 `ssh-skill` 安装为**全局 Claude skill**，且只下载：
 
 1. `SKILL.md`
-2. `bin/ssh-skill` —— **平台无关 launcher**（脚本，负责按当前 OS 选择正确二进制）
+2. `bin/ssh-skill` —— **POSIX/Git Bash launcher**（脚本，按 `uname -s` 选择正确二进制；Windows PowerShell/cmd 不执行它）
 3. **当前平台**预编译二进制
 
 **不要**安装或下载：`go/`、docs 源码树、另一平台二进制、全量 git 仓库。
 
-> 为何有 launcher：`SKILL.md` 统一调用 `${CLAUDE_SKILL_DIR}/bin/ssh-skill`，由 launcher 按 `uname -s` 自动选择
-> `ssh-skill-linux-amd64` / `ssh-skill-darwin-amd64` / `ssh-skill-windows-amd64.exe`，安装者无需关心当前 OS。
+> launcher 只用于 Linux / macOS / Git Bash：由 `uname -s` 选择
+> `ssh-skill-linux-amd64` / `ssh-skill-darwin-amd64` / `ssh-skill-windows-amd64.exe`。
+> Windows PowerShell 不能执行无扩展名的 launcher，直接调用
+> `& "$env:USERPROFILE\.claude\skills\ssh-skill\bin\ssh-skill-windows-amd64.exe" --version`。
+> Windows cmd 使用带引号的路径：
+> `"%USERPROFILE%\.claude\skills\ssh-skill\bin\ssh-skill-windows-amd64.exe" --version`。
+> WSL 需要 `ssh-skill-linux-amd64`；Windows 安装脚本不会下载它。
 
 ## 硬性约束
 
@@ -39,13 +44,14 @@
 ~/.claude/skills/ssh-skill/
 ├── SKILL.md
 └── bin/
-    ├── ssh-skill                      # launcher（平台无关，统一入口）
+    ├── ssh-skill                      # launcher（Linux / macOS / Git Bash 入口）
     ├── ssh-skill-linux-amd64          # Linux x86-64
     ├── ssh-skill-darwin-amd64         # macOS x86-64
     └── ssh-skill-windows-amd64.exe    # Windows x86-64
 ```
 
-一个平台实际只下载 launcher + **该平台对应**的那一个二进制。
+一个平台实际只下载 launcher + **该平台对应**的那一个二进制。Windows PowerShell/cmd
+不执行 launcher，直接调用 `ssh-skill-windows-amd64.exe`。
 
 ## 推荐执行方式（优先）
 
@@ -75,7 +81,7 @@ irm https://raw.githubusercontent.com/wjy2001/ssh-skill/master/scripts/install-s
 
 - Skill 定义：  
   `https://raw.githubusercontent.com/wjy2001/ssh-skill/master/.claude/skills/ssh-skill/SKILL.md`
-- launcher（所有平台都要）：  
+- launcher（仅 Linux / macOS / Git Bash 需要；Windows PowerShell/cmd 不需要）：
   `https://raw.githubusercontent.com/wjy2001/ssh-skill/master/.claude/skills/ssh-skill/bin/ssh-skill`
 - Linux x86-64 二进制：  
   `https://raw.githubusercontent.com/wjy2001/ssh-skill/master/.claude/skills/ssh-skill/bin/ssh-skill-linux-amd64`
@@ -85,18 +91,29 @@ irm https://raw.githubusercontent.com/wjy2001/ssh-skill/master/scripts/install-s
   `https://raw.githubusercontent.com/wjy2001/ssh-skill/master/.claude/skills/ssh-skill/bin/ssh-skill-windows-amd64.exe`
 
 下载后写入上述全局 skill 路径，并 `chmod +x`（Unix）后执行 `--version`。
-预编译二进制只提供 **amd64**；ARM64 用户需从源码构建（`./scripts/build.sh <os> arm64` 或 `.\scripts\build.ps1`）。
+Windows 回退只需下载 `SKILL.md` 与 `ssh-skill-windows-amd64.exe`；PowerShell/cmd 直接验证 `.exe`，不要执行 launcher。
+预编译二进制只提供 **amd64**；ARM64 用户需从源码构建（`./scripts/build.sh <os> arm64` 或 `.\scripts\build.ps1`），构建后直接调用 `ssh-skill-<os>-arm64[.exe]`；`bin/ssh-skill` launcher 只选 amd64，不能选 arm64。
 
 ## 验证
 
 安装后必须验证：
 
-```bash
-# Linux / macOS / Windows-Git-Bash（launcher 自动选平台二进制）
-~/.claude/skills/ssh-skill/bin/ssh-skill --version
+Linux / macOS / Windows-Git-Bash（launcher 自动选平台二进制）：
 
-# Windows (PowerShell) 不能执行无扩展名的 launcher，直接验证 .exe
-%USERPROFILE%\.claude\skills\ssh-skill\bin\ssh-skill-windows-amd64.exe --version
+```bash
+~/.claude/skills/ssh-skill/bin/ssh-skill --version
+```
+
+Windows PowerShell（不能执行无扩展名 launcher，直接验证 .exe）：
+
+```powershell
+& "$env:USERPROFILE\.claude\skills\ssh-skill\bin\ssh-skill-windows-amd64.exe" --version
+```
+
+Windows cmd：
+
+```cmd
+"%USERPROFILE%\.claude\skills\ssh-skill\bin\ssh-skill-windows-amd64.exe" --version
 ```
 
 ## 完成后汇报（简洁中文）
@@ -125,4 +142,4 @@ irm https://raw.githubusercontent.com/wjy2001/ssh-skill/master/scripts/install-s
 - 本文件可随时更新；用户侧 README 短提示词无需改动
 - 安装脚本变更时，同步更新本文件中的命令与约束
 - 二进制路径变更时，同步更新 raw URL
-- `bin/ssh-skill` 固定为 launcher；真实二进制一律以 `ssh-skill-<os>-<arch>[.exe]` 命名，切勿覆盖 launcher
+- `bin/ssh-skill` 固定为 POSIX/Git Bash launcher；Windows PowerShell/cmd 直接使用 `ssh-skill-windows-amd64.exe`；真实二进制一律以 `ssh-skill-<os>-<arch>[.exe]` 命名，切勿覆盖 launcher
