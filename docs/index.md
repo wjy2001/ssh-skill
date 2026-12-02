@@ -2,7 +2,7 @@
 title: ssh-skill 文档索引
 description: ssh-skill 的文档导航枢纽，按角色和主题组织所有项目文档的入口
 doc_type: reference
-last_updated: 2026-11-20
+last_updated: 2026-12-02
 audience: [所有开发者, AI Agent]
 ---
 
@@ -19,7 +19,9 @@ docs/
 ├── cli-reference.md      # 全部 CLI 子命令和参数参考
 ├── security.md           # 安全模型、加密方案、威胁分析
 ├── architecture.md       # 项目分层架构和数据流
-└── guides.md             # Claude Code 集成、部署、排错指南
+├── guides.md             # Claude Code 集成、部署、排错指南
+└── research/
+    └── connection-review.md  # 连接/传输实现评审（2026-12-01 研究时点）
 ```
 
 ## 文档治理边界
@@ -32,7 +34,7 @@ docs/
 ### 新用户（5 分钟上手）
 
 1. 先读本页，建立文档地图认知
-2. 仓库根目录 [`README.md`](../README.md) — 复制短提示词；agent 读取 [`install/PROMPT.md`](../install/PROMPT.md) 做最小安装（只取 skill + 当前平台二进制）
+2. 仓库根目录 [`README.md`](../README.md) — 复制短提示词；agent 读取 [`install/PROMPT.md`](../install/PROMPT.md) 做最小安装（只取 skill + launcher + 当前平台二进制）
 3. [`getting-started.md`](./getting-started.md) — 安装路径说明、初始化 vault，执行第一条命令
 4. [`cli-reference.md`](./cli-reference.md) — 了解所有可用命令
 5. [`security.md`](./security.md) — 理解你的凭证如何被保护
@@ -41,13 +43,14 @@ docs/
 
 1. [`cli-reference.md`](./cli-reference.md) — 命令参数速查
 2. [`guides.md`](./guides.md) — Claude Code 集成、部署到服务器、排错
-3. [`security.md`](./security.md) — 审计日志、密钥轮换
+3. [`security.md`](./security.md) — 审计日志、密钥生命周期（当前无自动轮换）
 
 ### 维护者 / 贡献者
 
 1. [`architecture.md`](./architecture.md) — 分层依赖、内部包结构
 2. [`security.md`](./security.md) — 加密实现细节
 3. [`guides.md`](./guides.md) — 构建、测试、发布流程
+4. [`research/connection-review.md`](./research/connection-review.md) — 连接复用、持久化与失败语义评审（注意研究时点）
 
 ### AI Agent
 
