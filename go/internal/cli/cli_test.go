@@ -203,10 +203,10 @@ func TestCmdVaultInit(t *testing.T) {
 	}
 }
 
-// TestVaultInitUpdatesLegacyWrittenFiles writes the key and vault exactly the
-// way the pre-atomic implementation did (os.WriteFile), then runs the real CLI.
-// The new implementation must read that data and modify it without rotating the
-// key or losing the stored servers.
+// TestVaultInitUpdatesLegacyWrittenFiles exercises init with a version 1 vault
+// produced by the current encryptor and written with os.WriteFile, as in the
+// historical implementation. It checks that init preserves the key and servers;
+// it does not independently establish compatibility with historical ciphertext.
 func TestVaultInitUpdatesLegacyWrittenFiles(t *testing.T) {
 	dir := withTempConfigDir(t)
 	key, err := vault.GenerateRandomKey()
