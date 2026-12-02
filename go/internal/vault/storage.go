@@ -21,16 +21,13 @@ func Save(path string, key []byte, vault *types.Vault) error {
 		return fmt.Errorf("vault: encrypt: %w", err)
 	}
 
-	// Ensure parent directory exists.
 	dir := filepath.Dir(path)
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		return fmt.Errorf("vault: create dir %s: %w", dir, err)
 	}
-
 	if err := os.WriteFile(path, encrypted, 0600); err != nil {
 		return fmt.Errorf("vault: write file %s: %w", path, err)
 	}
-
 	return nil
 }
 

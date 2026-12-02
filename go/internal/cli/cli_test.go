@@ -13,6 +13,7 @@ import (
 
 	"ssh-skill/internal/ssh"
 	"ssh-skill/internal/types"
+	"ssh-skill/internal/vault"
 )
 
 // withTempConfigDir points SSH_SKILL_CONFIG_DIR at a fresh temp dir for the
@@ -199,6 +200,58 @@ func TestCmdVaultInit(t *testing.T) {
 	}
 	if _, err := os.Stat(vaultPath); err != nil {
 		t.Errorf("vault file not created: %v", err)
+	}
+}
+
+// TestVaultInitUpdatesLegacyWrittenFiles writes the key and vault exactly the
+// way the pre-atomic implementation did (os.WriteFile), then runs the real CLI.
+// The new implementation must read that data and modify it without rotating the
+// key or losing the stored servers.
+func TestVaultInitUpdatesLegacyWrittenFiles(t *testing.T) {
+	dir := withTempConfigDir(t)
+	key, err := vault.GenerateRandomKey()
+	if err != nil {
+		t.Fatalf("GenerateRandomKey: %v", err)
+	}
+	keyPath := filepath.Join(dir, ".vault-key")
+	if err := os.WriteFile(keyPath, key, 0600); err != nil {
+		t.Fatalf("write legacy key: %v", err)
+	}
+	legacy := &types.Vault{
+		Version: 1,
+		Servers: []types.ServerConfig{{
+			ID: "legacy", Name: "Legacy", Host: "10.0.0.1", Port: 22, User: "root",
+			Auth: types.AuthConfig{Method: types.AuthPassword},
+		}},
+	}
+	plaintext, err := json.Marshal(legacy)
+	if err != nil {
+		t.Fatalf("marshal legacy vault: %v", err)
+	}
+	encrypted, err := vault.Encrypt(plaintext, key)
+	if err != nil {
+		t.Fatalf("encrypt legacy vault: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "servers.json.age"), encrypted, 0600); err != nil {
+		t.Fatalf("write legacy vault: %v", err)
+	}
+
+	if err := Run([]string{"ssh-skill", "vault", "init"}); err != nil {
+		t.Fatalf("vault init over legacy files: %v", err)
+	}
+	gotKey, err := os.ReadFile(keyPath)
+	if err != nil {
+		t.Fatalf("read key after init: %v", err)
+	}
+	if !bytes.Equal(gotKey, key) {
+		t.Fatal("vault init rotated a pre-existing key")
+	}
+	app, err := Load()
+	if err != nil {
+		t.Fatalf("load after init: %v", err)
+	}
+	if len(app.Vault.Servers) != 1 || app.Vault.Servers[0].ID != "legacy" {
+		t.Fatalf("legacy servers not preserved: %+v", app.Vault.Servers)
 	}
 }
 

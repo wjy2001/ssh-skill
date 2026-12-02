@@ -51,15 +51,16 @@ func cmdVaultInit(args []string) error {
 	if err != nil {
 		return err
 	}
+	// Save before reporting success so a failed write does not print a
+	// success message.
+	if err := app.Save(); err != nil {
+		return err
+	}
 	fmt.Printf("Vault initialized.\n")
 	fmt.Printf("  Config directory: %s\n", app.ConfigDir)
 	fmt.Printf("  Vault file:       %s\n", app.VaultPath)
 	fmt.Printf("  Key length:       %d bytes\n", len(app.VaultKey))
 	fmt.Printf("  Servers:          %d\n", len(app.Vault.Servers))
-	// Save the empty vault to ensure files exist.
-	if err := app.Save(); err != nil {
-		return err
-	}
 	fmt.Println("Vault key and empty configuration file created.")
 	return nil
 }
