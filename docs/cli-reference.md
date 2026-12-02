@@ -2,7 +2,7 @@
 title: CLI 命令参考
 description: ssh-skill 全部 CLI 子命令、参数和用法参考
 doc_type: reference
-last_updated: 2026-11-20
+last_updated: 2026-12-02
 audience: [所有开发者, 日常使用者]
 ---
 
@@ -46,9 +46,14 @@ ssh-skill vault init
 `ssh-skill vault init --help`（或 `-h`）只打印用法并退出，不创建、不改写任何文件。
 
 **行为**：
-- 幂等：vault 已存在时**保留**已有密钥和已有服务器配置，只确保文件和目录存在，不会清空服务器列表。
-- 密钥不存在时生成 32 字节随机 AES-256 密钥（`.vault-key`，权限 0600）。
-- 配置文件不存在时创建空加密配置文件；已存在则解密加载后原样写回。
+- 已有密钥与 vault 匹配且写入成功时，保留密钥和服务器配置，但会重新加密并覆盖 vault，并非只读操作。
+- 密钥不存在时生成 32 字节随机 AES-256 密钥（`.vault-key`，创建时请求权限 0600；Windows 访问控制依赖 ACL）。
+- `.vault-key` 存在但长度不是 32 字节时，命令报错退出，不会自动替换该文件。
+- 配置文件不存在时创建空加密配置文件；已存在则解密加载后重新加密写回（内容保留，密文字节会因新 salt 变化）。
+- 若 `.vault-key` 缺失但 `servers.json.age` 仍存在，命令会先生成新密钥，随后因无法解密旧文件而失败；这不是恢复手段。保留现有文件并优先恢复匹配备份；只有确认放弃原数据后才重置重建。
+- 成功输出中的 `Vault key and empty configuration file created.` 是固定文案，即使已有服务器配置也会打印；以相邻的 `Servers:` 数量为准。
+- 首次创建 key 没有多进程互斥，其他加载配置的命令也可能创建 key；必须串行化同一配置目录的首次使用和 vault 的读写。
+- vault 直接覆盖写入，中断或写入失败可能损坏文件；并发修改也可能丢失更新。特殊文件元数据不作保证，详见 [`security.md`](./security.md#写入与发布)。
 
 > 配置目录可通过 `SSH_SKILL_CONFIG_DIR` 环境变量覆盖，**不接受命令行 flag**（这是有意设计，避免每个命令都要重复解析 config-dir flag）。
 
@@ -82,7 +87,7 @@ ssh-skill add [flags]
 | `--password` | string | — | 密码（auth-type=password 时必需，加密后存储） |
 | `--key-path` | string | — | 私钥路径（auth-type=key 时必需，支持 `~` 展开） |
 
-> 注：当前实现不暴露 `--key-passphrase`、`--bastion-id`、`--config-dir` 等 flag，也不读取 `SSH_AUTH_SOCK`（agent 认证只在连接阶段读取）。如需 bastion，需手动编辑 vault JSON 后重新加密。
+> 注：当前实现不暴露 `--key-passphrase`、`--bastion-id`、`--config-dir` 等 flag，也不读取 `SSH_AUTH_SOCK`（agent 认证只在连接阶段读取）。CLI 也没有 bastion 配置入口；vault 内的 `Bastion` 字段只能由测试或其他内部代码写入，当前没有受支持的用户命令可添加跳板机。
 
 ---
 

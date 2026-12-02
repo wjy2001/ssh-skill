@@ -2,7 +2,7 @@
 title: 安全模型
 description: ssh-skill 的安全设计、威胁模型、加密方案和审计机制
 doc_type: explanation
-last_updated: 2026-11-20
+last_updated: 2026-12-02
 audience: [所有开发者, 安全审计者]
 ---
 
@@ -39,15 +39,24 @@ audience: [所有开发者, 安全审计者]
 
 ```
 ~/.ssh-skill/
-├── .vault-key                    # 32 字节随机 AES-256 密钥（权限 0600）
-├── servers.json.age              # 加密的服务器配置（AES-256-GCM，权限 0600）
-├── servers.json.age.known_hosts  # TOFU 固定的主机公钥（明文，权限 0600）
-└── audit.log                     # JSONL 审计日志（明文，权限 0600）
+├── .vault-key                    # 32 字节随机 AES-256 密钥
+├── servers.json.age              # 加密的服务器配置（AES-256-GCM）
+├── servers.json.age.known_hosts  # TOFU 固定的主机公钥（明文）
+└── audit.log                     # JSONL 审计日志（明文）
 ```
 
-- 目录权限：`0700`
-- 密钥文件、配置文件、`known_hosts`、审计日志权限：`0600`
-- 配置文件格式：JSON → AES-256-GCM 加密 → 二进制（`.age` 后缀仅命名约定）
+- 创建目录时请求 `0700`，创建密钥、vault、`known_hosts` 和审计文件时请求 `0600`；已有文件和目录的权限不会重新设置，Unix 权限也受 umask 影响。
+- 配置文件格式：JSON → AES-256-GCM 加密 → 二进制（`.age` 后缀仅命名约定）。
+- Windows 上 `0600` 不是 ACL 语义：新建文件的访问控制依赖目录的继承 ACL，已有文件的访问控制取决于其 ACL。请自行确保配置目录和文件仅允许可信用户访问。
+
+### 写入与发布
+
+- `servers.json.age` 使用 `os.WriteFile` 直接截断并覆盖；写入中断、磁盘空间不足或其他写入失败可能损坏原有 vault，不保证原子性或崩溃恢复。修改已有配置前应备份 vault 和对应密钥；两者合在一起可以解密凭证，须放在仓库外受限的位置，不上传、不放入聊天。Unix 上限制备份目录为 0700、文件为 0600；Windows 上检查 ACL，仅允许可信用户访问。
+- 首次生成 `.vault-key` 先检查文件是否存在再写入，没有多进程互斥；并发首次初始化可能生成不同密钥或覆盖密钥，导致已有数据无法解密。首次 key 创建不只发生在 `vault init`，其他加载配置的命令也可能触发；使用者须串行化首次使用，以及同一 vault 的读取和修改，避免读取不完整数据或丢失更新。
+- 不对 ACL、扩展属性、flags、压缩、链接等特殊元数据做额外检查、保护或保证；操作结果由操作系统和文件系统决定。现有文件可写时，更新不要求通过临时文件替换。
+- 密钥和 vault 的数据格式与旧版一致；持有匹配密钥时可读取旧密文并继续修改，无需迁移。密钥缺失时无法解密旧数据，应优先恢复匹配的备份。
+
+这些是基于当前源码的行为说明，并非跨文件系统保证；特殊元数据和中断恢复未作全面实测。SFTP 传输的临时文件替换机制不适用于 vault。
 
 ### 加密方案
 
@@ -109,7 +118,7 @@ AI agent 发起: ssh-skill exec --server X --command "rm -rf /"
 | 项 | 值 |
 |----|----|
 | 固定文件路径 | `<vault 文件路径>.known_hosts`，默认 `~/.ssh-skill/servers.json.age.known_hosts` |
-| 文件权限 | `0600`；父目录 `0700`，首次连接时自动创建 |
+| 文件权限 | 创建文件时请求 `0600`、创建父目录时请求 `0700`；已有权限不重设，Windows 依赖 ACL |
 | 直连 | 目标主机公钥写入固定文件 |
 | 跳板机 | 跳板机使用同一 host key 回调与同一文件，跳板机条目独立固定 |
 | 并发首次连接 | 无进程锁；每次握手前重新读取固定文件再追加，并发首次连接可能写出重复条目（幂等，不影响校验） |
@@ -177,13 +186,11 @@ AI agent 发起: ssh-skill exec --server X --command "rm -rf /"
 
 ## 安全检查清单
 
-- [ ] `~/.ssh-skill/` 权限为 0700
-- [ ] `~/.ssh-skill/.vault-key` 权限为 0600
-- [ ] `~/.ssh-skill/servers.json.age` 权限为 0600
-- [ ] `~/.ssh-skill/servers.json.age.known_hosts` 权限为 0600，且首次连接后核对过指纹
+- [ ] Unix 上检查配置目录权限为 0700、密钥、vault、`known_hosts` 与审计日志权限为 0600；Windows 上检查目录和各文件的 ACL，仅允许可信用户访问
+- [ ] 首次连接后核对 `servers.json.age.known_hosts` 中的指纹
 - [ ] 不在版本控制中提交 `.vault-key`、`servers.json.age` 或 `known_hosts`
 - [ ] 定期检查 `audit.log` 中是否有异常命令，以及 `error_kind=host_key_mismatch` 记录
-- [ ] 定期备份 `.vault-key`（丢失后无法解密已存储凭证）
+- [ ] 定期安全备份配套的 `.vault-key` 和 `servers.json.age`（密钥丢失后无法解密，vault 损坏也需要恢复备份）
 
 ## 相关文档
 

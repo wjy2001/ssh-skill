@@ -15,19 +15,17 @@ Secure SSH remote operations for AI agents (Claude Code / Codex).
 - **Git Bash compatibility**: The bundled launcher preserves remote POSIX paths in `--remote` and `--command` when it invokes the native Windows binary, while retaining normal conversion for local `--local /c/...` paths.
 - **Audit logging**: `exec`, `upload`, `download`, and `test` append JSONL records to `~/.ssh-skill/audit.log` with `action`, `server_id`, `duration_ms`, `error_kind`, `error_message`, and `retry_count`; config commands (`add`/`remove`/`list`/`vault`) are not audited
 - **CLI-first**: Usable with or without AI — `ssh-skill exec` works directly in your terminal
-- **Local only**: All configuration and credentials stored in `~/.ssh-skill/`, never leave your machine
+- **Local storage**: Configuration and credentials are stored in `~/.ssh-skill/` by default; protect any backups separately
 
 ## Install with Claude Code / Codex (recommended)
 
 **你不需要先手动 clone 本仓库，也不应下载全量源码。**
 
-安装说明**不写死在 README 里**，而是放在仓库文件：
+README 只保留最短安装入口与 agent 短提示词；完整安装说明见 [`docs/getting-started.md`](./docs/getting-started.md)。Agent 安装读取独立入口 [`install/PROMPT.md`](./install/PROMPT.md)，raw 地址稳定（agent 每次装都会拉最新版）：
 
-- 权威安装指令：[`install/PROMPT.md`](./install/PROMPT.md)
-- 稳定 raw 地址（agent 每次装都会拉最新版）：
-  `https://raw.githubusercontent.com/wjy2001/ssh-skill/master/install/PROMPT.md`
+`https://raw.githubusercontent.com/wjy2001/ssh-skill/master/install/PROMPT.md`
 
-这样以后只更新 `install/PROMPT.md` / 安装脚本即可；用户复制的短提示词不用改。
+这样以后只更新 `install/PROMPT.md` / 安装脚本 / getting-started 即可；用户复制的短提示词不用改。
 
 ### 一键安装提示词（复制即用 · 短提示词）
 
@@ -56,61 +54,16 @@ Secure SSH remote operations for AI agents (Claude Code / Codex).
 | `git clone` 全量 | 全仓库 | 是 |
 | 短提示词 → `PROMPT.md` → 安装脚本 | 几 KB 指令 + launcher + **1 个**平台二进制（约 6MB） | 否（只取 skill 文件） |
 
-仓库对公众仍可读；约束的是 **agent 安装路径只取 skill 与二进制**，不把源码树装进用户机器。
-
-### 安装后首次配置提示词（可选）
-
-安装完成后，若要继续让 agent 初始化并添加服务器，可再发：
-
-```text
-ssh-skill 已安装。请帮我完成首次配置：
-1. 执行 vault init（幂等，不要清空已有配置）
-2. 询问我服务器信息（id / host / user / auth-type / password 或 key-path）后再 add
-3. 用 test 验证连通性
-4. 不要在聊天中回显明文密码
-```
-
-### Agent 安装后的标准落点
-
-| 平台 | 全局技能路径 |
-|------|----------------|
-| Linux / macOS | `~/.claude/skills/ssh-skill/` |
-| Windows | `%USERPROFILE%\.claude\skills\ssh-skill\` |
-
-目录结构应为：
-
-```text
-~/.claude/skills/ssh-skill/
-├── SKILL.md
-└── bin/
-    ├── ssh-skill                       # launcher（平台无关，统一入口）
-    ├── ssh-skill-linux-amd64           # Linux x86-64
-    ├── ssh-skill-darwin-amd64          # macOS x86-64
-    └── ssh-skill-windows-amd64.exe     # Windows x86-64
-```
-
-> `bin/ssh-skill` 是平台无关 launcher，`SKILL.md` 一律调用它，由它按当前 OS 自动选择后面的真实二进制。每个平台实际只需 launcher + 该平台对应二进制。
+仓库对公众仍可读；约束的是 **agent 安装路径只取 skill、launcher 与当前平台二进制**，不把源码树装进用户机器。
 
 ## Manual Installation
 
-若你更想自己装，而不是让 agent 装：
-
-### Use the pre-built binary
+若你更想自己装，而不让 agent 装：
 
 ```bash
 git clone https://github.com/wjy2001/ssh-skill.git
 cd ssh-skill
 
-# Linux / macOS / Windows(Git Bash)——launcher 自动选择当前平台二进制
-.claude/skills/ssh-skill/bin/ssh-skill --version
-
-# Windows (PowerShell) 请用完整二进制名：
-.\.claude\skills\ssh-skill\bin\ssh-skill-windows-amd64.exe --version
-```
-
-### Install the skill globally
-
-```bash
 # Linux / macOS
 mkdir -p ~/.claude/skills/ssh-skill
 cp -r .claude/skills/ssh-skill/SKILL.md .claude/skills/ssh-skill/bin ~/.claude/skills/ssh-skill/
@@ -120,26 +73,7 @@ New-Item -ItemType Directory -Force -Path $env:USERPROFILE\.claude\skills\ssh-sk
 Copy-Item .claude\skills\ssh-skill\SKILL.md, .claude\skills\ssh-skill\bin $env:USERPROFILE\.claude\skills\ssh-skill\ -Recurse -Force
 ```
 
-### Build from source (optional)
-
-仅在需要改代码或预编译二进制不可用时：
-
-```bash
-# Linux / macOS
-./scripts/build.sh          # 构建当前平台，输出带 <os>-<arch> 后缀（如 ssh-skill-linux-amd64）
-
-# Windows (PowerShell)
-.\scripts\build.ps1         # 输出 ssh-skill-windows-amd64.exe
-```
-
-构建脚本会同步到 Codex 分发副本 `.agents/skills/ssh-skill/bin/`，且不会覆盖 `bin/ssh-skill` launcher。或手动：
-
-```bash
-cd go
-GOOS=linux GOARCH=amd64 go build -o ../.claude/skills/ssh-skill/bin/ssh-skill-linux-amd64 ./cmd/ssh-skill/
-```
-
-需要 Go 1.18+。
+验证安装、从源码构建与首次配置的完整步骤见 [`docs/getting-started.md`](./docs/getting-started.md)。
 
 ## Quick Start
 
@@ -188,7 +122,7 @@ SFTP packet size (32KB), per-file concurrency (16) and the 30s stall detector ar
 
 1. 用户复制 README **短提示词**（稳定、少改）
 2. Agent 读取最新 [`install/PROMPT.md`](./install/PROMPT.md)
-3. 只下载 skill + 当前平台二进制 → 装到全局 skills 目录
+3. 只下载 skill + launcher + 当前平台二进制 → 装到全局 skills 目录
 
 安装完成后，直接用自然语言即可，例如：
 
@@ -204,7 +138,7 @@ SFTP packet size (32KB), per-file concurrency (16) and the 30s stall detector ar
 
 - **Threat model**: Defends against passive credential leakage (environment variables, chat history, plaintext config files) and AI hallucination attacks (connecting to unauthorized servers). Host keys use TOFU: the first connection auto-trusts and pins the key to `~/.ssh-skill/servers.json.age.known_hosts` (both direct and bastion hosts), and a later key change is rejected with `host_key_mismatch`. A MITM on the very first connection is not prevented (verify the fingerprint out of band), and neither is an active attack where an attacker reads the vault key file via Bash. See [`docs/security.md`](./docs/security.md) for the full model.
 - **Encryption**: AES-256-GCM. A random 32-byte vault key is generated on first run; Argon2id (time=3, memory=64MB, threads=4) stretches that key with a per-encryption salt. This is not an end-user passphrase KDF.
-- **Storage**: All data in `~/.ssh-skill/` with 0600 file permissions, including the vault, audit log, and the TOFU `servers.json.age.known_hosts` file.
+- **Storage**: New files in `~/.ssh-skill/`, including the vault, audit log, and TOFU `servers.json.age.known_hosts`, request 0600 permissions where supported; existing permissions are not reset. On Windows, access depends on ACLs, including directory inheritance for new files. Vault writes directly overwrite the file and interruption can corrupt it; serialize first use and vault reads and writes, and back up the matching key and vault. Existing ciphertext and keys remain compatible; special file metadata has no additional protection. See [`docs/security.md`](./docs/security.md).
 - **Audit**: `exec`, `upload`, `download`, and `test` are logged with `action`, `server_id`, `server_host`, duration, `error_kind`, `error_message`, and `retry_count` (plus `command`/`exit_code` for exec and `path` for transfers). Config commands (`add`/`remove`/`list`/`vault`) are not audited today.
 - **Process exit codes**: `0` means the client completed the session (the remote command may still have returned non-zero — see audit `exit_code`); `1` means a client, connection, or configuration error.
 
@@ -236,6 +170,8 @@ ssh-skill/
 │       ├── audit/                # JSONL audit logging
 │       └── cli/                  # CLI subcommands
 ├── .claude/skills/ssh-skill/       # Claude Code skill (SKILL.md + checked-in bin/)
+├── .agents/skills/ssh-skill/       # Codex skill distribution (mirrors .claude)
+├── install/                        # Agent installation prompt (PROMPT.md)
 ├── scripts/                      # Cross-platform build scripts (build.sh, build.ps1)
 └── docs/                         # Project documentation
 ```

@@ -2,7 +2,7 @@
 title: 操作指南
 description: ssh-skill 的 Claude Code 集成、部署、CI/CD 和排错指南
 doc_type: how-to
-last_updated: 2026-11-20
+last_updated: 2026-12-02
 audience: [日常使用者, DevOps, 维护者]
 ---
 
@@ -12,20 +12,20 @@ audience: [日常使用者, DevOps, 维护者]
 
 ## Claude Code / Codex 集成
 
-### 推荐：短提示词 + 权威 PROMPT.md（无需 clone，不拉全量）
+### 推荐：短提示词 + PROMPT.md（无需 clone，不拉全量）
 
 分发主路径：
 
 1. 打开 <https://github.com/wjy2001/ssh-skill>
 2. 复制 README 中的**短提示词**（几乎不变）
-3. Agent 去读取最新权威指令：
+3. Agent 去读取独立的安装入口：
    [`install/PROMPT.md`](../install/PROMPT.md)
    raw：`https://raw.githubusercontent.com/wjy2001/ssh-skill/master/install/PROMPT.md`
 4. 或由用户/agent 直接跑最小安装脚本：
    - Linux / macOS: `curl -fsSL https://raw.githubusercontent.com/wjy2001/ssh-skill/master/scripts/install-skill.sh | bash`
    - Windows: `irm https://raw.githubusercontent.com/wjy2001/ssh-skill/master/scripts/install-skill.ps1 | iex`
 
-安装结果只应包含 `SKILL.md` + **当前平台**二进制。
+安装结果只应包含 `SKILL.md` + launcher `bin/ssh-skill` + **当前平台**二进制。
 **禁止** agent 为安装目的执行 `git clone` / 下载 zipball / 拉取 `go/` 等全量树。
 
 用户复制的短提示词不用随安装细节变更而更新；改 `install/PROMPT.md` / `scripts/install-skill.*` 即可实时生效。
@@ -38,20 +38,7 @@ audience: [日常使用者, DevOps, 维护者]
 
 ### 手动安装技能
 
-若你已 clone 仓库，将 `ssh-skill` 安装到全局 skills 目录时，**必须同时复制** `SKILL.md` 与 `bin/`：
-
-```bash
-# 仓库已自带预编译 bin/（launcher + linux/darwin/windows amd64 二进制），无需构建；如需重构建再跑：
-#   ./scripts/build.sh          # Linux/macOS/Windows-Git-Bash，默认构建当前平台（输出带 <os>-<arch> 后缀）
-#   .\scripts\build.ps1         # Windows (PowerShell)
-# 全局安装示例（Linux / macOS）：
-mkdir -p ~/.claude/skills/ssh-skill
-cp -r .claude/skills/ssh-skill/SKILL.md .claude/skills/ssh-skill/bin ~/.claude/skills/ssh-skill/
-
-# Windows (PowerShell)
-New-Item -ItemType Directory -Force -Path $env:USERPROFILE\.claude\skills\ssh-skill
-Copy-Item .claude\skills\ssh-skill\SKILL.md, .claude\skills\ssh-skill\bin $env:USERPROFILE\.claude\skills\ssh-skill\ -Recurse -Force
-```
+若你已 clone 仓库，将 `ssh-skill` 安装到全局 skills 目录时，**必须同时复制** `SKILL.md` 与 `bin/`。完整命令与平台差异见 [`getting-started.md` 的「手动安装（可选）」](./getting-started.md)。
 
 只复制 `SKILL.md` 而不带 `bin/` 时，技能无法调用 `ssh-skill`。Claude Code 会在你请求 SSH 操作时加载该技能。
 
@@ -85,24 +72,15 @@ Claude Code 会通过技能 / 受控 Bash 调用 `ssh-skill` CLI；此时由 **C
 
 ### 本地开发环境
 
-```bash
-# Use the build scripts (recommended):
-#   ./scripts/build.sh          # Linux/macOS/Windows-Git-Bash，构建当前平台
-#   .\scripts\build.ps1         # Windows (PowerShell)
-# These output binaries with an <os>-<arch> suffix (e.g. ssh-skill-linux-amd64)
-# and never overwrite the `bin/ssh-skill` launcher.
-# Manual cross-compile (example):
-cd go
-GOOS=linux GOARCH=amd64 go build -o ../.claude/skills/ssh-skill/bin/ssh-skill-linux-amd64 ./cmd/ssh-skill/
-```
+构建当前平台与手动交叉编译的命令见 [`getting-started.md` 的「从源码构建（可选）」](./getting-started.md)。
 
 ### 生产服务器
 
 `ssh-skill` 是单一静态二进制，部署只需复制文件：
 
 ```bash
-# 在构建机上
-GOOS=linux GOARCH=amd64 go build -o ssh-skill ./cmd/ssh-skill/
+# 在仓库根目录的构建机上
+(cd go && GOOS=linux GOARCH=amd64 go build -o ../ssh-skill ./cmd/ssh-skill/)
 
 # 复制到目标服务器
 scp ssh-skill user@server:/usr/local/bin/
@@ -143,16 +121,7 @@ ssh-skill vault init
 
 ### 构建
 
-推荐使用构建脚本（输出带 `<os>-<arch>` 后缀，不会覆盖 `bin/ssh-skill` launcher）：
-
-```bash
-./scripts/build.sh     # Linux/macOS/Windows-Git-Bash，构建当前平台
-.\scripts\build.ps1    # Windows (PowerShell)
-
-# 手动（指定平台）：
-cd go
-GOOS=linux GOARCH=amd64 go build -o ../.claude/skills/ssh-skill/bin/ssh-skill-linux-amd64 ./cmd/ssh-skill/
-```
+推荐使用构建脚本（输出带 `<os>-<arch>` 后缀，不会覆盖 `bin/ssh-skill` launcher）。完整命令与手动交叉编译示例见 [`getting-started.md` 的「从源码构建（可选）」](./getting-started.md)。
 
 ### 运行测试
 
@@ -202,7 +171,12 @@ PowerShell 不经过 MSYS2，可直接调用 `ssh-skill-windows-amd64.exe`。
 2. `Load` vault：文件不存在则得到空服务器列表；已存在则解密加载现有配置。
 3. `Save()`：把当前 vault（含已有服务器，或空列表）写回加密配置文件。
 
-因此重复执行 `vault init` 是安全的：不会清空已有服务器配置，也不会强制换密钥。
+在密钥匹配、写入成功且没有并发操作的情况下，重复执行 `vault init` 会保留已有服务器配置和密钥；它仍会重写 vault，并非只读操作。
+
+补充限制：
+
+- vault 直接覆盖写入，中断或失败可能损坏数据；请备份匹配的密钥和配置，并串行化首次使用及 vault 的读写。其他加载配置的命令也可能首次创建 key。
+- 不检查或保证特殊文件元数据；Windows 的新建文件访问控制依赖目录 ACL。详见 [`security.md`](./security.md#写入与发布)。
 
 **如需完全重置**（会丢失已有凭证与配置）：
 
@@ -362,7 +336,7 @@ ssh-skill exec --server prod --command "pg_dump mydb > /tmp/mydb.sql" --timeout 
 
 ### vault init 不会清掉已有配置
 
-弱网排查中重新执行 `ssh-skill vault init` 是安全的：它保留已有密钥和已有服务器配置，不会清空服务器列表（详见上文「vault init 行为（幂等）」）。
+弱网排查不需要重新执行 `ssh-skill vault init`。密钥匹配且写入成功时，它保留已有服务器配置，但仍会重写 vault；损坏或密钥不匹配时不能靠它恢复（详见上文「vault init 行为（幂等）」）。
 
 ## 相关文档
 

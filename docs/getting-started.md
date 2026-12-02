@@ -2,7 +2,7 @@
 title: 快速入门
 description: ssh-skill 的安装、配置和 5 分钟上手教程
 doc_type: tutorial
-last_updated: 2026-07-16
+last_updated: 2026-12-02
 audience: [新用户, 所有开发者]
 ---
 
@@ -10,7 +10,7 @@ audience: [新用户, 所有开发者]
 
 5 分钟内完成安装、初始化并执行第一条远程命令。
 
-**推荐路径**：不先手动 clone，也**不要**下载全量仓库。打开 [GitHub README](https://github.com/wjy2001/ssh-skill)，复制**短提示词**，让 agent 去读最新的 [`install/PROMPT.md`](../install/PROMPT.md) 并只安装 skill + 当前平台二进制。
+**推荐路径**：不先手动 clone，也**不要**下载全量仓库。直接复制本文下方的**短提示词**，让 agent 去读最新的 [`install/PROMPT.md`](../install/PROMPT.md) 并只安装 skill + launcher + 当前平台二进制。
 
 ## 前置条件
 
@@ -18,15 +18,15 @@ audience: [新用户, 所有开发者]
 - 对目标服务器有 SSH 访问权限（密码、密钥或 SSH agent）
 - 使用预编译二进制时**不需要**安装 Go；仅从源码构建时需要 Go 1.18+
 
-## 安装（推荐：短提示词 + 权威 PROMPT.md）
+## 安装（推荐：短提示词 + PROMPT.md）
 
 你**不需要**先拉取本仓库，也**不应**让 agent `git clone` 全量项目。
-权威安装步骤在仓库文件（可随时更新，用户复制的短提示词不用改）：
+本文介绍手动安装和上手；Agent 安装以独立的执行指令为准（可随时更新，用户复制的短提示词不用改）：
 
-- 权威指令：[`install/PROMPT.md`](../install/PROMPT.md)
+- Agent 指令：[`install/PROMPT.md`](../install/PROMPT.md)
 - 稳定 raw：`https://raw.githubusercontent.com/wjy2001/ssh-skill/master/install/PROMPT.md`
 
-安装面只允许：`SKILL.md` + 当前平台二进制（约 6MB），不要 `go/`、docs 源码树。
+安装面只允许：`SKILL.md` + launcher `bin/ssh-skill` + 当前平台二进制（约 6MB），不要 `go/`、docs 源码树。
 
 ### 给 agent 的短提示词（复制即用）
 
@@ -59,7 +59,7 @@ irm https://raw.githubusercontent.com/wjy2001/ssh-skill/master/scripts/install-s
 | Linux / macOS | `~/.claude/skills/ssh-skill/` |
 | Windows | `%USERPROFILE%\.claude\skills\ssh-skill\` |
 
-完整提示词与可选「首次配置提示词」见仓库根目录 [`README.md`](../README.md)。
+短提示词与可选「首次配置提示词」见本文。
 
 ## 手动安装（可选）
 
@@ -78,7 +78,7 @@ cd ssh-skill
 .\.claude\skills\ssh-skill\bin\ssh-skill-windows-amd64.exe --version
 ```
 
-二进制已签入仓库，无运行时依赖。仅在重新构建时需要 Go 工具链（1.18+）。
+二进制已签入仓库，无运行时依赖。仅在重新构建时需要 Go 工具链（1.18+）。预编译二进制只覆盖 amd64；ARM64 需从源码构建（见下文），并直接调用生成的 `ssh-skill-<os>-arm64[.exe]`，`bin/ssh-skill` launcher 只选择 amd64 名称。
 
 ### 从源码构建（可选）
 
@@ -93,6 +93,8 @@ cd ssh-skill
 ```
 
 构建脚本把 `go/cmd/ssh-skill/` 编译到 `.claude/skills/ssh-skill/bin/`（输出带 `<os>-<arch>` 后缀，如 `ssh-skill-linux-amd64` / `ssh-skill-windows-amd64.exe`），并同步到 Codex 分发副本 `.agents/skills/ssh-skill/bin/`。`bin/ssh-skill` launcher 不会被覆盖。需要 Go 1.18+。
+
+ARM64 示例：`./scripts/build.sh linux arm64` 或 `./scripts/build.sh darwin arm64`；Windows ARM64 须使用原生 ARM64 PowerShell 运行 `.\scripts\build.ps1`，脚本按该进程的 `PROCESSOR_ARCHITECTURE` 输出 `ssh-skill-windows-arm64.exe`。在 x64 模拟 PowerShell 中该变量可能为 `AMD64`，脚本会构建 amd64。生成后直接调用带 `-arm64` 后缀的二进制，`bin/ssh-skill` launcher 不选择 ARM64。若在 x64 主机交叉编译 Windows ARM64，构建脚本不会自动切换架构；在 Bash/Git Bash 中可执行 `cd go && GOOS=windows GOARCH=arm64 go build -o ../.claude/skills/ssh-skill/bin/ssh-skill-windows-arm64.exe ./cmd/ssh-skill/`。
 
 ### 手动构建
 
@@ -128,6 +130,18 @@ New-Item -ItemType Directory -Force -Path $env:USERPROFILE\.claude\skills\ssh-sk
 Copy-Item .claude\skills\ssh-skill\SKILL.md, .claude\skills\ssh-skill\bin $env:USERPROFILE\.claude\skills\ssh-skill\ -Recurse -Force
 ```
 
+### 首次配置提示词（可选）
+
+安装完成后，若要继续让 agent 初始化并添加服务器，可再发：
+
+```text
+ssh-skill 已安装。请帮我完成首次配置：
+1. 已有配置时，先在仓库外安全备份匹配的 .vault-key 和 servers.json.age；不要上传或放入聊天，确保只有可信用户可访问
+2. 串行执行 vault init，不与其他 vault 读写并发；已有配置会被重新写入，中断可能损坏数据
+3. 询问我服务器信息（id / host / user / auth-type / password 或 key-path）后再 add
+4. 用 test 验证连通性，不要在聊天中回显明文密码
+```
+
 ## 首次配置
 
 ### 1. 初始化 Vault
@@ -136,7 +150,7 @@ Copy-Item .claude\skills\ssh-skill\SKILL.md, .claude\skills\ssh-skill\bin $env:U
 ssh-skill vault init
 ```
 
-该命令会创建 `~/.ssh-skill/` 目录（权限 0700）、生成随机 32 字节 AES-256 密钥、创建空的加密配置文件。
+首次使用时，该命令会创建 `~/.ssh-skill/` 目录、生成随机 32 字节 AES-256 密钥、创建空的加密配置文件；已有有效配置时会加载并重新写入。vault 直接覆盖写入，中断可能损坏数据；串行化首次使用以及 vault 的读写，并备份匹配的密钥和配置。权限及限制详见 [`security.md`](./security.md#写入与发布)。
 
 ### 2. 添加服务器
 

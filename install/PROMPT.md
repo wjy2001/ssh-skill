@@ -28,8 +28,8 @@
 1. **禁止** `git clone`
 2. **禁止** 下载 zipball / tarball / 全量仓库
 3. **禁止** 默认从源码 `go build`（仅当最小下载失败且用户明确同意时才可）
-4. **禁止** 修改用户已有 vault：`~/.ssh-skill/`（Windows 同理）
-5. 只写全局 skill 目录，不把源码树落盘到用户机器
+4. 安装阶段**禁止**修改用户已有 vault：`~/.ssh-skill/`（Windows 同理）；仅在用户明确要求首次配置时按下文执行
+5. 安装阶段只写全局 skill 目录，不把源码树落盘到用户机器
 
 ## 安装落点
 
@@ -92,7 +92,7 @@ irm https://raw.githubusercontent.com/wjy2001/ssh-skill/master/scripts/install-s
 
 下载后写入上述全局 skill 路径，并 `chmod +x`（Unix）后执行 `--version`。
 Windows 回退只需下载 `SKILL.md` 与 `ssh-skill-windows-amd64.exe`；PowerShell/cmd 直接验证 `.exe`，不要执行 launcher。
-预编译二进制只提供 **amd64**；ARM64 用户需从源码构建（`./scripts/build.sh <os> arm64` 或 `.\scripts\build.ps1`），构建后直接调用 `ssh-skill-<os>-arm64[.exe]`；`bin/ssh-skill` launcher 只选 amd64，不能选 arm64。
+预编译二进制只提供 **amd64**；ARM64 用户需经用户明确同意后从源码构建（`./scripts/build.sh <os> arm64`；Windows 使用原生 ARM64 PowerShell 运行 `.\scripts\build.ps1`）。脚本按进程的 `PROCESSOR_ARCHITECTURE` 选择架构，x64 模拟 PowerShell 会构建 amd64。构建后直接调用 `ssh-skill-<os>-arm64[.exe]`；`bin/ssh-skill` launcher 只选 amd64，不能选 arm64。完整说明见 `docs/getting-started.md`。
 
 ## 验证
 
@@ -132,10 +132,10 @@ Windows cmd：
 
 若用户明确要求初始化：
 
-1. `vault init`（幂等；已有配置时不要清空）
-2. 询问服务器信息（id / host / user / auth-type / password 或 key-path）后再 `add`
-3. `test` 验证连通性
-4. 不要在聊天中回显明文密码
+1. 若已有配置，先在仓库外安全备份匹配的 `.vault-key` 和 `servers.json.age`；不要上传或放入聊天，确保只有可信用户可访问。
+2. 串行执行 `vault init`，不要并发运行其他读写 vault 的命令。已有密钥与配置匹配且写入成功时保留服务器；它会重写 vault，中断可能损坏数据。
+3. 询问服务器信息（id / host / user / auth-type / password 或 key-path）后再 `add`。
+4. `test` 验证连通性；不要在聊天中回显明文密码。
 
 ## 维护说明（给仓库维护者）
 

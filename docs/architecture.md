@@ -2,7 +2,7 @@
 title: 项目架构
 description: ssh-skill 的分层架构、内部包结构和数据流
 doc_type: explanation
-last_updated: 2026-11-20
+last_updated: 2026-12-02
 audience: [维护者, 贡献者, AI Agent]
 ---
 
@@ -101,7 +101,7 @@ ssh-skill/
 │       ├── vault/
 │       │   ├── vault.go          # AES-256-GCM 加解密
 │       │   ├── keygen.go         # EnsureKey / 随机密钥
-│       │   └── storage.go        # 配置文件读写
+│       │   └── storage.go        # vault 加密保存和读取
 │       ├── ssh/
 │       │   ├── client.go         # 连接、认证、跳板机、TOFU known_hosts、重试与诊断
 │       │   ├── errors.go         # 哨兵错误 + ClassifyError/IsRetryable 分类器
@@ -126,6 +126,8 @@ ssh-skill/
 ├── .claude/skills/ssh-skill/       # Claude Code 技能定义
 │   ├── SKILL.md                  # 技能描述、安全规则、工作流
 │   └── bin/                      # 预编译二进制（已签入仓库分发）
+├── .agents/skills/ssh-skill/       # Codex 分发副本（与 .claude 同步）
+├── install/                        # Agent 安装提示词（PROMPT.md）
 ├── scripts/                      # 跨平台构建脚本
 └── docs/                         # 项目文档（你在读的）
 ```
@@ -175,7 +177,7 @@ ssh-skill/
 
 ### 主机密钥 TOFU（含跳板机）
 
-- 校验文件是 `<vault 路径>.known_hosts`，即默认 `~/.ssh-skill/servers.json.age.known_hosts`；目录 0700，文件 0600，首次连接时自动创建。
+- 校验文件是 `<vault 路径>.known_hosts`，即默认 `~/.ssh-skill/servers.json.age.known_hosts`；创建时目录请求 0700、文件请求 0600，已有权限不重设，Windows 依赖 ACL。首次连接时自动创建。
 - 首次见到某主机时自动信任并追加固定该公钥；后续连接若密钥变化或被 revoke，立即拒绝，错误分类为 `host_key_mismatch` 且不重试。
 - 直连与跳板机使用**同一个** host key 回调与同一个文件；跳板机与目标机各自独立留条目。
 - 每次握手前重新读取固定文件，因此同一进程内先追加的条目会在后续连接中生效；没有进程锁或降级路径，并发首次连接可能写出重复条目（幂等，不影响校验结果）。

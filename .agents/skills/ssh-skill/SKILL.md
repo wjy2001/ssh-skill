@@ -83,6 +83,8 @@ Keepalive probes run every 15s and tear the connection down after 3 consecutive 
 
 ### First-time setup
 
+Serialize first use and vault reads and writes for a shared configuration directory: commands that load configuration can create the first key, and vault updates directly overwrite the file. Interrupted writes can corrupt it. Before changing an existing vault, back up the matching `.vault-key` and `servers.json.age` outside the repository, with access limited to trusted users; do not upload them or put them in chat. New files' access on Windows depends on directory ACLs; existing permissions are not reset.
+
 ```bash
 <entrypoint> vault init
 ```
@@ -156,5 +158,5 @@ Keepalive probes run every 15s and tear the connection down after 3 consecutive 
 | `host_key_mismatch` | Host key changed (server reinstall/rotation, or MITM) | Verify the new fingerprint out of band, then remove the stale entry from `~/.ssh-skill/servers.json.age.known_hosts` and reconnect |
 | `network_timeout` or a stalled transfer | Lossy or silent link | Inspect `--verbose` stage timings and raise `--connect-timeout` / `--timeout`; a transfer stalled for 30s with no progress is not retried |
 | `attempt N/M` in a transfer error | Transfer retried and still failed | Check `error_kind`; permanent errors (missing file, permission denied, size mismatch) are not worth retrying |
-| `vault: decryption failed` | Vault key corrupted or changed | Re-initialize with `<entrypoint> vault init` |
+| `vault: decryption failed` | Vault corrupted or key missing, changed, or mismatched | Preserve the files and restore a matching key and vault backup; `vault init` cannot recover them |
 | `no valid authentication method` | Missing or wrong auth config | Re-add server with correct auth type |
