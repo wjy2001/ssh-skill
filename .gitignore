@@ -1,5 +1,5 @@
 # Skill binaries (shipped with the repo for distribution)
-# .claude/skills/ssh-ops/bin/  -- intentionally NOT ignored
+# .claude/skills/ssh-skill/bin/  -- intentionally NOT ignored
 
 # Harness CE 工作区与 AI 项目指令（本地保留，不进版本库）
 .harness/
@@ -17,6 +17,7 @@ go/*.exe
 # Local context
 .omo/
 .omc/
+.codegraph/
 
 # Local databases (stray test/dev artifacts from other tools)
 *.db
