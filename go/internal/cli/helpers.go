@@ -16,17 +16,40 @@ import (
 	"ssh-skill/internal/types"
 )
 
+func prepareRemote(serverID string, out outputOptions) (*App, *types.ServerConfig, error) {
+	app, err := Load()
+	if err != nil {
+		return nil, nil, err
+	}
+	cfg, err := resolveServer(app, serverID)
+	if err != nil {
+		err = reportFailure(os.Stdout, fmt.Errorf("server '%s': %w", serverID, err), out)
+		return nil, nil, err
+	}
+	return app, cfg, nil
+}
+
+// serverIndex returns the first server with the given ID, or -1 if absent.
+func (a *App) serverIndex(id string) int {
+	for i := range a.Vault.Servers {
+		if a.Vault.Servers[i].ID == id {
+			return i
+		}
+	}
+	return -1
+}
+
 // resolveServer finds a server by ID, decrypts its password (and the bastion
 // password) on a deep copy, and wires the vault's known_hosts into the config.
 // The vault objects are never mutated: every command gets its own config, so a
 // decrypted password cannot leak back into app.Vault.Servers.
 func resolveServer(app *App, serverID string) (*types.ServerConfig, error) {
-	stored, err := ssh.FindServer(app.Vault, serverID)
-	if err != nil {
-		return nil, err
+	i := app.serverIndex(serverID)
+	if i < 0 {
+		return nil, fmt.Errorf("%w: %s", ssh.ErrServerNotFound, serverID)
 	}
 
-	cfg := cloneServerConfig(stored)
+	cfg := cloneServerConfig(&app.Vault.Servers[i])
 
 	if err := decryptAuth(app.VaultKey, &cfg.Auth); err != nil {
 		return nil, fmt.Errorf("decrypt password: %w", err)
@@ -49,6 +72,10 @@ func cloneServerConfig(src *types.ServerConfig) *types.ServerConfig {
 	if src.Bastion != nil {
 		bastion := *src.Bastion
 		cfg.Bastion = &bastion
+	}
+	if src.JumpServer != nil {
+		jumpServer := *src.JumpServer
+		cfg.JumpServer = &jumpServer
 	}
 	return &cfg
 }
@@ -115,8 +142,9 @@ func parseSubcommandFlags(fs *flag.FlagSet, usage string, args []string) (help b
 
 // outputOptions carries the flags that change how a command reports results.
 type outputOptions struct {
-	Verbose bool
-	JSON    bool
+	Verbose       bool
+	JSON          bool
+	dynamicTarget bool
 }
 
 // jsonEnvelope is the single JSON object printed by --json. Result holds the
@@ -186,6 +214,22 @@ func messageOf(diag *types.DiagnosticInfo, err error) string {
 	return err.Error()
 }
 
+func remoteAuditEntry(action string, cfg *types.ServerConfig, serverID string, durationMs int64, diag *types.DiagnosticInfo, err error) *types.AuditEntry {
+	entry := &types.AuditEntry{
+		Timestamp:    time.Now().UTC().Format(time.RFC3339),
+		Action:       action,
+		ServerID:     serverID,
+		ServerHost:   hostPort(cfg.Host, ssh.EffectivePort(cfg)),
+		DurationMs:   durationMs,
+		ErrorKind:    kindOf(diag, err),
+		ErrorMessage: messageOf(diag, err),
+	}
+	if diag != nil {
+		entry.RetryCount = diag.RetryCount
+	}
+	return entry
+}
+
 // reportFailure handles a failure that happens before any result exists (an
 // unknown server id, a vault lookup error). In --json mode it prints a valid
 // envelope so consumers always get JSON; otherwise the error is returned
@@ -194,9 +238,7 @@ func reportFailure(w io.Writer, err error, opts outputOptions) error {
 	if err == nil || !opts.JSON {
 		return err
 	}
-	kind, _ := ssh.ClassifyError(err)
-	writeJSON(w, jsonEnvelope{OK: false, Error: err.Error(), ErrorKind: kind})
-	return reported(err)
+	return reportResult(w, nil, nil, err)
 }
 
 // reportExec prints a command result in text or JSON form and returns the error
@@ -230,6 +272,9 @@ func reportTest(stdout, stderr io.Writer, result *types.TestResult, testErr erro
 		logStageTimings(stderr, "test", result.Diagnostics)
 	}
 	target := fmt.Sprintf("%s (%s@%s)", result.ServerID, result.User, hostPort(result.Host, result.Port))
+	if result.Mode == types.ModeJumpServer && !(opts.dynamicTarget && testErr != nil) {
+		target = fmt.Sprintf("%s (jumpserver %s@%s -> asset=%s, system_user=%s)", result.ServerID, result.User, hostPort(result.Host, result.Port), result.TargetAsset, result.TargetSystemUser)
+	}
 	if testErr != nil {
 		fmt.Fprintf(stderr, "Connection to %s FAILED: %v\n", target, testErr)
 		return reported(testErr)

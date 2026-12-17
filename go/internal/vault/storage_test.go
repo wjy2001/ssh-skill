@@ -2,7 +2,6 @@ package vault
 
 import (
 	"encoding/base64"
-	"encoding/json"
 	"os"
 	"path/filepath"
 	"testing"
@@ -32,45 +31,16 @@ func TestLoadHistoricalVault(t *testing.T) {
 	if len(loaded.Servers) != 1 || loaded.Servers[0].ID != "legacy-fixture" || loaded.Servers[0].Host != "example.com" {
 		t.Fatalf("historical vault contents: %+v", loaded.Servers)
 	}
-	if err := Save(path, key, loaded); err != nil {
-		t.Fatal(err)
-	}
-	loaded, err = Load(path, key)
-	if err != nil || len(loaded.Servers) != 1 || loaded.Servers[0].ID != "legacy-fixture" {
-		t.Fatalf("reload saved historical vault: %+v, %v", loaded, err)
-	}
-}
-
-func TestLoadVaultWrittenByLegacyWritePath(t *testing.T) {
-	dir := t.TempDir()
-	path := filepath.Join(dir, "servers.json.age")
-	key, err := GenerateRandomKey()
-	if err != nil {
-		t.Fatal(err)
-	}
-	legacy := &types.Vault{Version: 1, Servers: []types.ServerConfig{{ID: "legacy", Host: "10.0.0.9", Port: 22, User: "root"}}}
-	plaintext, err := json.Marshal(legacy)
-	if err != nil {
-		t.Fatal(err)
-	}
-	encrypted, err := Encrypt(plaintext, key)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(path, encrypted, 0600); err != nil {
-		t.Fatal(err)
-	}
-	loaded, err := Load(path, key)
-	if err != nil || len(loaded.Servers) != 1 || loaded.Servers[0].ID != "legacy" {
-		t.Fatalf("load legacy vault: %+v, %v", loaded, err)
-	}
 	loaded.Servers[0].ID = "updated"
 	if err := Save(path, key, loaded); err != nil {
 		t.Fatal(err)
 	}
 	loaded, err = Load(path, key)
-	if err != nil || len(loaded.Servers) != 1 || loaded.Servers[0].ID != "updated" {
-		t.Fatalf("load updated vault: %+v, %v", loaded, err)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(loaded.Servers) != 1 || loaded.Servers[0].ID != "updated" || loaded.Servers[0].Host != "example.com" {
+		t.Fatalf("updated historical vault contents: %+v", loaded.Servers)
 	}
 }
 

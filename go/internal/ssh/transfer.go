@@ -14,10 +14,6 @@ import (
 	"ssh-skill/internal/types"
 )
 
-// transferBufferSize is the buffer size used for file transfers (256KB).
-// Larger than io.Copy default (32KB) for better throughput on high-latency links.
-const transferBufferSize = 256 * 1024
-
 // TransferOptions customizes an upload/download.
 type TransferOptions struct {
 	// Timeout bounds the whole transfer (all attempts). Zero means no extra
@@ -111,11 +107,13 @@ func (pw *progressWriter) Write(p []byte) (int, error) {
 
 // UploadWithOptions uploads localPath to remotePath with explicit options.
 // The cfg must have its password already decrypted (done by the CLI layer).
+// The result and its diagnostics are non-nil even on failure.
 func UploadWithOptions(ctx context.Context, cfg *types.ServerConfig, localPath, remotePath string, opts TransferOptions, onProgress types.ProgressCallback) (*types.FileTransferResult, error) {
 	return transferFile(ctx, cfg, transferUpload, localPath, remotePath, opts, onProgress)
 }
 
 // DownloadWithOptions downloads remotePath to localPath with explicit options.
+// The result and its diagnostics are non-nil even on failure.
 func DownloadWithOptions(ctx context.Context, cfg *types.ServerConfig, remotePath, localPath string, opts TransferOptions, onProgress types.ProgressCallback) (*types.FileTransferResult, error) {
 	return transferFile(ctx, cfg, transferDownload, localPath, remotePath, opts, onProgress)
 }
@@ -140,6 +138,10 @@ func transferFile(ctx context.Context, cfg *types.ServerConfig, dir transferDire
 		ServerID:    serverID,
 		Path:        remotePath,
 		Diagnostics: &types.DiagnosticInfo{},
+	}
+
+	if cfg != nil && cfg.JumpServer != nil {
+		return failTransferBeforeStart(result, fmt.Errorf("%w: file transfer is not supported for JumpServer connections", ErrConfigInvalid))
 	}
 
 	// Pre-flight the local source: missing/permission/directory failures are
@@ -168,8 +170,31 @@ func transferFile(ctx context.Context, cfg *types.ServerConfig, dir transferDire
 	connectOpts := opts.Connect
 	connectOpts.Retry.MaxAttempts = 1 // one dial per attempt; see the loop bound
 
-	var lastErr error
-	for attempt := 1; attempt <= retryCfg.MaxAttempts; attempt++ {
+	// Limit deferred cleanup to this attempt, before retrying or returning.
+	runAttempt := func() (int64, *types.DiagnosticInfo, error) {
+		client, diag, err := ConnectWithDiagnostics(transferCtx, cfg, connectOpts)
+		if err != nil {
+			return 0, diag, err
+		}
+		defer client.Close()
+
+		sftpClient, err := newSFTPClient(transferCtx, client, opts.SFTP)
+		if err != nil {
+			if cause := guardCause(ctx, transferCtx, ErrTransferTimeout, "transfer timeout", client); cause != nil {
+				err = cause
+			}
+			return 0, diag, err
+		}
+		defer sftpClient.Close()
+
+		diag.Stage = "transfer"
+		sessionStart := time.Now()
+		written, err := runTransferSession(transferCtx, ctx, client, sftpClient, opts.SFTP.StallTimeout, dir, localPath, remotePath, onProgress)
+		diag.Timings.SessionMs = time.Since(sessionStart).Milliseconds()
+		return written, diag, err
+	}
+
+	for attempt := 1; ; attempt++ {
 		if attempt > 1 {
 			timer := time.NewTimer(retryCfg.BaseDelay)
 			select {
@@ -183,62 +208,21 @@ func transferFile(ctx context.Context, cfg *types.ServerConfig, dir transferDire
 			return finalizeTransferFailure(result, dir, err, attempt-1, retryCfg.MaxAttempts, totalStart)
 		}
 
-		client, connectDiag, connectErr := ConnectWithDiagnostics(transferCtx, cfg, connectOpts)
-		if connectDiag != nil {
-			result.Diagnostics = connectDiag
-		}
-		if connectErr != nil {
-			lastErr = connectErr
-			if !IsRetryable(connectErr) || ctx.Err() != nil || transferCtx.Err() != nil || attempt >= retryCfg.MaxAttempts {
-				return finalizeTransferFailure(result, dir, connectErr, attempt-1, retryCfg.MaxAttempts, totalStart)
-			}
-			continue
-		}
-
-		sftpClient, sftpErr := newSFTPClient(transferCtx, client, opts.SFTP)
-		if sftpErr != nil {
-			if cause := guardCause(ctx, transferCtx, ErrTransferTimeout, "transfer timeout", client); cause != nil {
-				sftpErr = cause
-			}
-			_ = client.Close()
-			lastErr = sftpErr
-			if !IsRetryable(sftpErr) || ctx.Err() != nil || transferCtx.Err() != nil || attempt >= retryCfg.MaxAttempts {
-				return finalizeTransferFailure(result, dir, sftpErr, attempt-1, retryCfg.MaxAttempts, totalStart)
-			}
-			continue
-		}
-
-		result.Diagnostics.Stage = "transfer"
-		result.Diagnostics.ErrorKind = ""
-		result.Diagnostics.ErrorMessage = ""
-
-		sessionStart := time.Now()
-		written, sessionErr := runTransferSession(transferCtx, ctx, client, sftpClient, opts.SFTP.StallTimeout, dir, localPath, remotePath, onProgress)
-		result.Diagnostics.Timings.SessionMs = time.Since(sessionStart).Milliseconds()
-		_ = sftpClient.Close()
-		_ = client.Close()
-
-		if sessionErr == nil {
+		written, diag, err := runAttempt()
+		result.Diagnostics = diag
+		if err == nil {
 			result.SizeBytes = written
-			result.Diagnostics.Stage = "completed"
-			result.Diagnostics.ErrorKind = ""
-			result.Diagnostics.ErrorMessage = ""
-			result.Diagnostics.RetryCount = attempt - 1
-			result.Diagnostics.Timings.TotalMs = time.Since(totalStart).Milliseconds()
-			result.DurationMs = result.Diagnostics.Timings.TotalMs
+			diag.Stage = "completed"
+			diag.RetryCount = attempt - 1
+			diag.Timings.TotalMs = time.Since(totalStart).Milliseconds()
+			result.DurationMs = diag.Timings.TotalMs
 			return result, nil
 		}
 
-		lastErr = sessionErr
-		if ctx.Err() != nil || transferCtx.Err() != nil || !IsRetryable(sessionErr) || attempt >= retryCfg.MaxAttempts {
-			return finalizeTransferFailure(result, dir, sessionErr, attempt-1, retryCfg.MaxAttempts, totalStart)
+		if !IsRetryable(err) || ctx.Err() != nil || transferCtx.Err() != nil || attempt >= retryCfg.MaxAttempts {
+			return finalizeTransferFailure(result, dir, err, attempt-1, retryCfg.MaxAttempts, totalStart)
 		}
 	}
-
-	if lastErr == nil {
-		lastErr = fmt.Errorf("%w: no transfer attempt made", ErrConnectFailed)
-	}
-	return finalizeTransferFailure(result, dir, lastErr, retryCfg.MaxAttempts-1, retryCfg.MaxAttempts, totalStart)
 }
 
 // runTransferSession runs one whole-transfer attempt with a stall watchdog.
@@ -322,9 +306,8 @@ func failTransferBeforeStart(result *types.FileTransferResult, err error) (*type
 	return result, err
 }
 
-// finalizeTransferFailure fills diagnostics and wraps the error with the real
-// number of attempts made. retries is the count of retries already performed,
-// so the final attempt number is retries+1.
+// finalizeTransferFailure fills diagnostics and reports the attempt number,
+// including when its retry delay was interrupted before dialing.
 func finalizeTransferFailure(result *types.FileTransferResult, dir transferDirection, err error, retries, maxAttempts int, start time.Time) (*types.FileTransferResult, error) {
 	diag := result.Diagnostics
 	if diag.Stage == "" || diag.Stage == "connected" {

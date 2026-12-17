@@ -55,14 +55,9 @@ func runTransferCommand(args []string, cmd transferCommand) error {
 		return err
 	}
 
-	app, err := Load()
+	app, cfg, err := prepareRemote(*serverID, out)
 	if err != nil {
 		return err
-	}
-
-	cfg, err := resolveServer(app, *serverID)
-	if err != nil {
-		return reportFailure(os.Stdout, fmt.Errorf("server '%s': %w", *serverID, err), out)
 	}
 
 	// The progress bar is stderr-only and meaningless next to a JSON document.
@@ -74,13 +69,6 @@ func runTransferCommand(args []string, cmd transferCommand) error {
 	}
 
 	result, transferErr := cmd.transfer(context.Background(), cfg, *localPath, *remotePath, opts, progress)
-	if result == nil {
-		result = &types.FileTransferResult{
-			ServerID:    cfg.ID,
-			Path:        *remotePath,
-			Diagnostics: &types.DiagnosticInfo{},
-		}
-	}
 
 	if !out.JSON {
 		if transferErr != nil {
@@ -99,18 +87,7 @@ func runTransferCommand(args []string, cmd transferCommand) error {
 
 // transferAuditEntry builds the audit record for an upload or download.
 func transferAuditEntry(action string, cfg *types.ServerConfig, remotePath string, result *types.FileTransferResult, transferErr error) *types.AuditEntry {
-	entry := &types.AuditEntry{
-		Timestamp:    time.Now().UTC().Format(time.RFC3339),
-		Action:       action,
-		ServerID:     result.ServerID,
-		ServerHost:   hostPort(cfg.Host, cfg.Port),
-		Path:         remotePath,
-		DurationMs:   result.DurationMs,
-		ErrorKind:    kindOf(result.Diagnostics, transferErr),
-		ErrorMessage: messageOf(result.Diagnostics, transferErr),
-	}
-	if result.Diagnostics != nil {
-		entry.RetryCount = result.Diagnostics.RetryCount
-	}
+	entry := remoteAuditEntry(action, cfg, result.ServerID, result.DurationMs, result.Diagnostics, transferErr)
+	entry.Path = remotePath
 	return entry
 }

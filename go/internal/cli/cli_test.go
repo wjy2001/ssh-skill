@@ -3,6 +3,8 @@ package cli
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"net"
 	"os"
 	"path/filepath"
@@ -13,7 +15,6 @@ import (
 
 	"ssh-skill/internal/ssh"
 	"ssh-skill/internal/types"
-	"ssh-skill/internal/vault"
 )
 
 // withTempConfigDir points SSH_SKILL_CONFIG_DIR at a fresh temp dir for the
@@ -23,6 +24,29 @@ func withTempConfigDir(t *testing.T) string {
 	dir := t.TempDir()
 	t.Setenv("SSH_SKILL_CONFIG_DIR", dir)
 	return dir
+}
+
+// withStdin replaces os.Stdin with a regular file containing content so tests
+// exercise the non-TTY stdin paths deterministically.
+func withStdin(t *testing.T, content string, fn func()) {
+	t.Helper()
+	f, err := os.CreateTemp(t.TempDir(), "stdin-*")
+	if err != nil {
+		t.Fatalf("create stdin file: %v", err)
+	}
+	if _, err := f.WriteString(content); err != nil {
+		t.Fatalf("write stdin file: %v", err)
+	}
+	if _, err := f.Seek(0, 0); err != nil {
+		t.Fatalf("seek stdin file: %v", err)
+	}
+	orig := os.Stdin
+	os.Stdin = f
+	defer func() {
+		os.Stdin = orig
+		_ = f.Close()
+	}()
+	fn()
 }
 
 func captureStdout(t *testing.T, fn func()) string {
@@ -51,6 +75,230 @@ func captureStderr(t *testing.T, fn func()) string {
 	var buf bytes.Buffer
 	_, _ = buf.ReadFrom(r)
 	return buf.String()
+}
+
+func TestCmdAddPasswordStdin(t *testing.T) {
+	t.Run("reads one line and strips CRLF", func(t *testing.T) {
+		dir := withTempConfigDir(t)
+		const secret = "Synthetic-Stdin-Pass-1"
+		var addErr error
+		var out string
+		withStdin(t, secret+"\r\n", func() {
+			out = captureStdout(t, func() {
+				addErr = cmdAdd([]string{
+					"--id", "prod", "--host", "example.com",
+					"--auth-type", "password", "--password-stdin",
+				})
+			})
+		})
+		if addErr != nil {
+			t.Fatalf("cmdAdd: %v", addErr)
+		}
+		if strings.Contains(out, secret) {
+			t.Errorf("stdout leaked password: %q", out)
+		}
+		raw, err := os.ReadFile(filepath.Join(dir, "servers.json.age"))
+		if err != nil {
+			t.Fatalf("read vault: %v", err)
+		}
+		if strings.Contains(string(raw), secret) {
+			t.Fatal("plaintext password leaked into vault file on disk")
+		}
+		app, err := Load()
+		if err != nil {
+			t.Fatalf("Load: %v", err)
+		}
+		if len(app.Vault.Servers) != 1 {
+			t.Fatalf("servers = %d, want 1", len(app.Vault.Servers))
+		}
+		plain, err := decryptField(app.VaultKey, app.Vault.Servers[0].Auth.EncryptedPassword)
+		if err != nil || plain != secret {
+			t.Fatalf("decrypted password = %q, err=%v, want synthetic secret", plain, err)
+		}
+	})
+
+	t.Run("conflicts with --password without writing vault", func(t *testing.T) {
+		dir := withTempConfigDir(t)
+		var addErr error
+		withStdin(t, "stdin-secret\n", func() {
+			addErr = cmdAdd([]string{
+				"--id", "prod", "--host", "example.com",
+				"--auth-type", "password",
+				"--password", "flag-secret", "--password-stdin",
+			})
+		})
+		if addErr == nil || !strings.Contains(addErr.Error(), "cannot be used together") {
+			t.Fatalf("cmdAdd error = %v, want conflict error", addErr)
+		}
+		if strings.Contains(addErr.Error(), "stdin-secret") || strings.Contains(addErr.Error(), "flag-secret") {
+			t.Errorf("error leaked password: %v", addErr)
+		}
+		assertDirEmpty(t, dir)
+	})
+
+	t.Run("rejects non-password auth type without writing vault", func(t *testing.T) {
+		dir := withTempConfigDir(t)
+		var addErr error
+		withStdin(t, "stdin-secret\n", func() {
+			addErr = cmdAdd([]string{
+				"--id", "prod", "--host", "example.com",
+				"--auth-type", "agent", "--password-stdin",
+			})
+		})
+		if addErr == nil || !strings.Contains(addErr.Error(), "only be used with --auth-type password") {
+			t.Fatalf("cmdAdd error = %v, want auth-type error", addErr)
+		}
+		assertDirEmpty(t, dir)
+	})
+
+	t.Run("rejects empty input without writing vault", func(t *testing.T) {
+		for _, input := range []string{"", "\n", "\r\n"} {
+			dir := withTempConfigDir(t)
+			var addErr error
+			withStdin(t, input, func() {
+				addErr = cmdAdd([]string{
+					"--id", "prod", "--host", "example.com",
+					"--auth-type", "password", "--password-stdin",
+				})
+			})
+			if addErr == nil || !strings.Contains(addErr.Error(), "input is empty") {
+				t.Fatalf("cmdAdd(%q) error = %v, want empty input error", input, addErr)
+			}
+			assertDirEmpty(t, dir)
+		}
+	})
+
+	t.Run("non-TTY password auth without password keeps old error", func(t *testing.T) {
+		withTempConfigDir(t)
+		var addErr error
+		withStdin(t, "", func() {
+			addErr = cmdAdd([]string{
+				"--id", "prod", "--host", "example.com",
+				"--auth-type", "password",
+			})
+		})
+		if addErr == nil || addErr.Error() != "--password is required for auth-type=password" {
+			t.Fatalf("cmdAdd error = %v, want old password required error", addErr)
+		}
+	})
+}
+
+func TestCmdListJumpServerDisplay(t *testing.T) {
+	t.Run("no JumpServer entry keeps exact legacy format", func(t *testing.T) {
+		withTempConfigDir(t)
+		if err := cmdAdd([]string{
+			"--id", "prod", "--name", "Production",
+			"--host", "10.0.0.1", "--port", "2222", "--auth-type", "agent",
+		}); err != nil {
+			t.Fatalf("cmdAdd: %v", err)
+		}
+		out := captureStdout(t, func() {
+			if err := cmdList(nil); err != nil {
+				t.Fatalf("cmdList: %v", err)
+			}
+		})
+		want := fmt.Sprintf("%-20s %-30s %-25s %-10s\n", "ID", "HOST", "NAME", "AUTH") +
+			"--------------------------------------------------------------------------------\n" +
+			fmt.Sprintf("%-20s %-30s %-25s %-10s\n", "prod", "10.0.0.1:2222", "Production", "agent")
+		if out != want {
+			t.Errorf("list output mismatch:\n got: %q\nwant: %q", out, want)
+		}
+		if strings.Contains(out, "MODE") || strings.Contains(out, "TARGET") {
+			t.Errorf("legacy list output unexpectedly has mode/target columns: %q", out)
+		}
+	})
+
+	t.Run("JumpServer entry adds mode and target columns", func(t *testing.T) {
+		withTempConfigDir(t)
+		if err := cmdAdd([]string{
+			"--id", "prod", "--name", "Production",
+			"--host", "10.0.0.1", "--port", "22", "--auth-type", "agent",
+		}); err != nil {
+			t.Fatalf("cmdAdd ordinary: %v", err)
+		}
+		if err := cmdAdd([]string{
+			"--id", "jump-web", "--name", "JumpServer Web",
+			"--host", "jumpserver.example.com", "--user", "alice",
+			"--auth-type", "password", "--password", "synthetic-secret",
+			"--jumpserver-asset", "10.0.0.10", "--jumpserver-system-user", "ops",
+		}); err != nil {
+			t.Fatalf("cmdAdd jumpserver: %v", err)
+		}
+		out := captureStdout(t, func() {
+			if err := cmdList(nil); err != nil {
+				t.Fatalf("cmdList: %v", err)
+			}
+		})
+		if strings.Contains(out, "synthetic-secret") {
+			t.Errorf("list output leaked password: %q", out)
+		}
+		wantHeader := fmt.Sprintf("%-20s %-30s %-25s %-10s %-12s %-40s\n", "ID", "HOST", "NAME", "AUTH", "MODE", "TARGET")
+		if !strings.Contains(out, wantHeader) {
+			t.Errorf("list output missing mode/target header:\n got: %q\nwant contains: %q", out, wantHeader)
+		}
+		wantOrdinary := fmt.Sprintf("%-20s %-30s %-25s %-10s %-12s %-40s\n", "prod", "10.0.0.1:22", "Production", "agent", "ssh", "-")
+		if !strings.Contains(out, wantOrdinary) {
+			t.Errorf("list output missing ordinary row:\n got: %q\nwant contains: %q", out, wantOrdinary)
+		}
+		wantJump := fmt.Sprintf("%-20s %-30s %-25s %-10s %-12s %-40s\n", "jump-web", "jumpserver.example.com:2222", "JumpServer Web", "password", "jumpserver", "asset=10.0.0.10 system_user=ops")
+		if !strings.Contains(out, wantJump) {
+			t.Errorf("list output missing JumpServer row:\n got: %q\nwant contains: %q", out, wantJump)
+		}
+	})
+}
+
+func TestReportTestJumpServerDisplay(t *testing.T) {
+	result := &types.TestResult{
+		ServerID:         "jump-web",
+		Host:             "jumpserver.example.com",
+		Port:             2222,
+		User:             "alice",
+		OK:               true,
+		DurationMs:       9,
+		Mode:             types.ModeJumpServer,
+		TargetAsset:      "10.0.0.10",
+		TargetSystemUser: "ops",
+	}
+	const target = "jump-web (jumpserver alice@jumpserver.example.com:2222 -> asset=10.0.0.10, system_user=ops)"
+
+	var stdout, stderr bytes.Buffer
+	if err := reportTest(&stdout, &stderr, result, nil, outputOptions{}); err != nil {
+		t.Fatalf("reportTest text success: %v", err)
+	}
+	if want := "Connection to " + target + " OK — 9ms\n"; stdout.String() != want {
+		t.Errorf("stdout = %q, want %q", stdout.String(), want)
+	}
+	if stderr.Len() != 0 {
+		t.Errorf("stderr = %q, want empty", stderr.String())
+	}
+
+	stdout.Reset()
+	stderr.Reset()
+	boom := errors.New("mock failure")
+	gotErr := reportTest(&stdout, &stderr, result, boom, outputOptions{})
+	if gotErr == nil || !IsReported(gotErr) {
+		t.Errorf("reportTest text failure = %v, want reported error", gotErr)
+	}
+	if want := "Connection to " + target + " FAILED: mock failure\n"; stderr.String() != want {
+		t.Errorf("stderr = %q, want %q", stderr.String(), want)
+	}
+
+	stdout.Reset()
+	stderr.Reset()
+	if err := reportTest(&stdout, &stderr, result, nil, outputOptions{JSON: true}); err != nil {
+		t.Fatalf("reportTest JSON: %v", err)
+	}
+	var env struct {
+		OK     bool              `json:"ok"`
+		Result *types.TestResult `json:"result"`
+	}
+	if err := json.Unmarshal(stdout.Bytes(), &env); err != nil {
+		t.Fatalf("stdout is not JSON: %v\n%s", err, stdout.String())
+	}
+	if !env.OK || env.Result == nil || env.Result.Mode != types.ModeJumpServer ||
+		env.Result.TargetAsset != "10.0.0.10" || env.Result.TargetSystemUser != "ops" {
+		t.Errorf("envelope = %+v, want jumpserver mode and target fields", env)
+	}
 }
 
 func TestCmdAddPasswordServer(t *testing.T) {
@@ -90,29 +338,31 @@ func TestCmdAddPasswordServer(t *testing.T) {
 	}
 }
 
-func TestCmdAddDuplicateIDRejected(t *testing.T) {
-	withTempConfigDir(t)
-
-	args := []string{"--id", "dup", "--host", "10.0.0.1", "--auth-type", "agent"}
-	if err := cmdAdd(args); err != nil {
+func TestCmdAddErrorOrder(t *testing.T) {
+	dir := withTempConfigDir(t)
+	args := []string{"--id", "dup", "--host", "example.com", "--auth-type"}
+	if err := cmdAdd(append(args, "agent")); err != nil {
 		t.Fatalf("first add: %v", err)
 	}
-	err := cmdAdd(args)
-	if err == nil {
-		t.Fatal("expected error for duplicate id, got nil")
+	if err := cmdAdd(append(args, "invalid")); err == nil || err.Error() != "server with id 'dup' already exists" {
+		t.Fatalf("add with duplicate ID and invalid auth = %v, want duplicate ID error", err)
 	}
-	if !strings.Contains(err.Error(), "already exists") {
-		t.Errorf("duplicate error message: %v", err)
+	if err := os.WriteFile(filepath.Join(dir, "servers.json.age"), []byte("bad"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := cmdAdd(append(args, "invalid")); err == nil || !strings.Contains(err.Error(), "load vault: vault: decrypt:") {
+		t.Fatalf("add with unreadable vault and invalid auth = %v, want vault load error", err)
 	}
 }
 
 func TestCmdAddMissingRequiredFlags(t *testing.T) {
-	withTempConfigDir(t)
+	dir := withTempConfigDir(t)
 	// Missing --host and --auth-type.
 	err := cmdAdd([]string{"--id", "x"})
 	if err == nil {
 		t.Fatal("expected error for missing required flags, got nil")
 	}
+	assertDirEmpty(t, dir)
 }
 
 func TestCmdListEmptyAndPopulated(t *testing.T) {
@@ -145,17 +395,31 @@ func TestCmdListEmptyAndPopulated(t *testing.T) {
 func TestCmdRemove(t *testing.T) {
 	withTempConfigDir(t)
 
-	_ = cmdAdd([]string{"--id", "del-me", "--host", "10.0.0.1", "--auth-type", "agent"})
-
-	err := cmdRemove([]string{"--id", "del-me"})
+	app, err := Load()
 	if err != nil {
-		t.Fatalf("cmdRemove: %v", err)
+		t.Fatal(err)
+	}
+	first := types.ServerConfig{ID: "first", Host: "example.com", Tags: []string{"keep"}}
+	last := types.ServerConfig{ID: "last", Host: "example.net", Auth: types.AuthConfig{Method: types.AuthAgent}}
+	app.Vault.Servers = []types.ServerConfig{first, {ID: "del-me"}, last}
+	if err := app.Save(); err != nil {
+		t.Fatal(err)
 	}
 
-	// Removing again should fail.
-	err = cmdRemove([]string{"--id", "del-me"})
-	if err == nil {
-		t.Fatal("expected error when removing non-existent server, got nil")
+	args := []string{"--id", "del-me"}
+	if err := cmdRemove(args); err != nil {
+		t.Fatalf("cmdRemove: %v", err)
+	}
+	app, err = Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := []types.ServerConfig{first, last}; !reflect.DeepEqual(app.Vault.Servers, want) {
+		t.Fatalf("remaining servers = %+v, want %+v", app.Vault.Servers, want)
+	}
+
+	if err := cmdRemove(args); err == nil || err.Error() != "server 'del-me' not found" {
+		t.Fatalf("removing again = %v, want not found", err)
 	}
 }
 
@@ -186,7 +450,9 @@ func TestCmdVaultInit(t *testing.T) {
 	dir := withTempConfigDir(t)
 
 	out := captureStdout(t, func() {
-		_ = cmdVault([]string{"init"})
+		if err := Run([]string{"ssh-skill", "vault", "init"}); err != nil {
+			t.Fatalf("vault init: %v", err)
+		}
 	})
 	if !strings.Contains(out, "Vault initialized") {
 		t.Errorf("vault init output: %q", out)
@@ -200,58 +466,6 @@ func TestCmdVaultInit(t *testing.T) {
 	}
 	if _, err := os.Stat(vaultPath); err != nil {
 		t.Errorf("vault file not created: %v", err)
-	}
-}
-
-// TestVaultInitUpdatesLegacyWrittenFiles exercises init with a version 1 vault
-// produced by the current encryptor and written with os.WriteFile, as in the
-// historical implementation. It checks that init preserves the key and servers;
-// it does not independently establish compatibility with historical ciphertext.
-func TestVaultInitUpdatesLegacyWrittenFiles(t *testing.T) {
-	dir := withTempConfigDir(t)
-	key, err := vault.GenerateRandomKey()
-	if err != nil {
-		t.Fatalf("GenerateRandomKey: %v", err)
-	}
-	keyPath := filepath.Join(dir, ".vault-key")
-	if err := os.WriteFile(keyPath, key, 0600); err != nil {
-		t.Fatalf("write legacy key: %v", err)
-	}
-	legacy := &types.Vault{
-		Version: 1,
-		Servers: []types.ServerConfig{{
-			ID: "legacy", Name: "Legacy", Host: "10.0.0.1", Port: 22, User: "root",
-			Auth: types.AuthConfig{Method: types.AuthPassword},
-		}},
-	}
-	plaintext, err := json.Marshal(legacy)
-	if err != nil {
-		t.Fatalf("marshal legacy vault: %v", err)
-	}
-	encrypted, err := vault.Encrypt(plaintext, key)
-	if err != nil {
-		t.Fatalf("encrypt legacy vault: %v", err)
-	}
-	if err := os.WriteFile(filepath.Join(dir, "servers.json.age"), encrypted, 0600); err != nil {
-		t.Fatalf("write legacy vault: %v", err)
-	}
-
-	if err := Run([]string{"ssh-skill", "vault", "init"}); err != nil {
-		t.Fatalf("vault init over legacy files: %v", err)
-	}
-	gotKey, err := os.ReadFile(keyPath)
-	if err != nil {
-		t.Fatalf("read key after init: %v", err)
-	}
-	if !bytes.Equal(gotKey, key) {
-		t.Fatal("vault init rotated a pre-existing key")
-	}
-	app, err := Load()
-	if err != nil {
-		t.Fatalf("load after init: %v", err)
-	}
-	if len(app.Vault.Servers) != 1 || app.Vault.Servers[0].ID != "legacy" {
-		t.Fatalf("legacy servers not preserved: %+v", app.Vault.Servers)
 	}
 }
 
@@ -269,8 +483,8 @@ func captureBoth(t *testing.T, fn func()) (stdout, stderr string) {
 	return stdout, stderr
 }
 
-// closedPort returns a localhost port that is guaranteed to refuse connections,
-// so commands exercise the real dial path without an SSH server.
+// closedPort releases an ephemeral loopback port to exercise the real dial
+// failure path without an SSH server.
 func closedPort(t *testing.T) int {
 	t.Helper()
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
@@ -309,13 +523,9 @@ func storeServer(t *testing.T, id, host string, port int, user string) {
 }
 
 // readAuditEntries parses every JSONL audit record written so far.
-func readAuditEntries(t *testing.T) []types.AuditEntry {
+func readAuditEntries(t *testing.T, dir string) []types.AuditEntry {
 	t.Helper()
-	app, err := Load()
-	if err != nil {
-		t.Fatalf("Load: %v", err)
-	}
-	raw, err := os.ReadFile(app.AuditLog.Path())
+	raw, err := os.ReadFile(filepath.Join(dir, "audit.log"))
 	if err != nil {
 		t.Fatalf("read audit log: %v", err)
 	}
@@ -348,7 +558,7 @@ func TestResolveServerClonesAndDecryptsBastion(t *testing.T) {
 	if err != nil {
 		t.Fatalf("encrypt bastion password: %v", err)
 	}
-	app.Vault.Servers = append(app.Vault.Servers, types.ServerConfig{
+	server := types.ServerConfig{
 		ID:   "prod",
 		Host: "10.0.0.1",
 		Port: 2222,
@@ -361,11 +571,15 @@ func TestResolveServerClonesAndDecryptsBastion(t *testing.T) {
 			User: "jump",
 			Auth: types.AuthConfig{Method: types.AuthPassword, EncryptedPassword: bastionPassword},
 		},
-	})
+	}
+	app.Vault.Servers = []types.ServerConfig{{ID: "other"}, server, {ID: "prod", Host: "example.net"}}
 
 	cfg, err := resolveServer(app, "prod")
 	if err != nil {
 		t.Fatalf("resolveServer: %v", err)
+	}
+	if cfg.Host != server.Host {
+		t.Fatalf("resolveServer chose host %q, want first matching record %q", cfg.Host, server.Host)
 	}
 
 	if cfg.Auth.EncryptedPassword != "topsecret" {
@@ -379,7 +593,7 @@ func TestResolveServerClonesAndDecryptsBastion(t *testing.T) {
 	}
 
 	// The in-memory vault must stay encrypted and unshared with the caller.
-	stored := app.Vault.Servers[0]
+	stored := app.Vault.Servers[1]
 	if stored.Auth.EncryptedPassword != password {
 		t.Errorf("vault password was mutated: %q", stored.Auth.EncryptedPassword)
 	}
@@ -392,18 +606,6 @@ func TestResolveServerClonesAndDecryptsBastion(t *testing.T) {
 	cfg.Tags[0] = "mutated"
 	if stored.Tags[0] != "prod" {
 		t.Errorf("vault tags were mutated through the returned config: %v", stored.Tags)
-	}
-}
-
-func TestResolveServerUnknownID(t *testing.T) {
-	withTempConfigDir(t)
-
-	app, err := Load()
-	if err != nil {
-		t.Fatalf("Load: %v", err)
-	}
-	if _, err := resolveServer(app, "ghost"); err == nil {
-		t.Fatal("expected an error for an unknown server id")
 	}
 }
 
@@ -478,84 +680,16 @@ func TestTransferInvalidFlags(t *testing.T) {
 	}
 }
 
-// jsonExecEnvelope mirrors the --json document for exec.
-type jsonExecEnvelope struct {
-	OK          bool                  `json:"ok"`
-	Error       string                `json:"error"`
-	ErrorKind   string                `json:"error_kind"`
-	Diagnostics *types.DiagnosticInfo `json:"diagnostics"`
-	Result      *types.ExecResult     `json:"result"`
-}
-
-func TestCmdExecJSONFailureIsStructuredAndSilent(t *testing.T) {
-	withTempConfigDir(t)
-	port := closedPort(t)
-	storeServer(t, "web", "127.0.0.1", port, "deploy")
-
-	var cmdErr error
-	stdout, stderr := captureBoth(t, func() {
-		cmdErr = cmdExec([]string{"--server", "web", "--command", "uptime", "--json", "--connect-timeout", "2"})
-	})
-
-	if cmdErr == nil {
-		t.Fatal("expected the refused connection to fail")
-	}
-	if !IsReported(cmdErr) {
-		t.Error("a --json failure is already printed as JSON; the error must be marked as reported")
-	}
-	if stderr != "" {
-		t.Errorf("stderr = %q, want empty (no unstructured text next to the JSON document)", stderr)
-	}
-
-	var env jsonExecEnvelope
-	if err := json.Unmarshal([]byte(stdout), &env); err != nil {
-		t.Fatalf("stdout is not a single JSON document: %v\n%s", err, stdout)
-	}
-	if env.OK {
-		t.Error("ok = true for a failed exec")
-	}
-	if env.Error == "" {
-		t.Error("error is empty for a failed exec")
-	}
-	if env.ErrorKind == "" {
-		t.Error("error_kind is empty for a failed exec")
-	}
-	if env.Result == nil || env.Result.ServerID != "web" || env.Result.Command != "uptime" {
-		t.Errorf("result = %+v, want the exec identity fields", env.Result)
-	}
-}
-
-func TestCmdExecPlainFailureIsNotPrintedTwice(t *testing.T) {
-	withTempConfigDir(t)
-	port := closedPort(t)
-	storeServer(t, "web", "127.0.0.1", port, "deploy")
-
-	var cmdErr error
-	_, stderr := captureBoth(t, func() {
-		cmdErr = cmdExec([]string{"--server", "web", "--command", "uptime", "--connect-timeout", "2"})
-	})
-
-	if cmdErr == nil {
-		t.Fatal("expected the refused connection to fail")
-	}
-	if IsReported(cmdErr) {
-		t.Error("plain text exec failures must be left for main.go to print exactly once")
-	}
-	if stderr != "" {
-		t.Errorf("stderr = %q, want empty here; main.go prints the error once", stderr)
-	}
-}
-
 func TestCmdExecJSONUnknownServerIsJSON(t *testing.T) {
-	withTempConfigDir(t)
+	dir := withTempConfigDir(t)
 
 	var cmdErr error
 	stdout, stderr := captureBoth(t, func() {
-		cmdErr = cmdExec([]string{"--server", "ghost", "--command", "uptime", "--json"})
+		cmdErr = Run([]string{"ssh-skill", "exec", "--server", "ghost", "--command", "uptime", "--json"})
 	})
 
-	if cmdErr == nil {
-		t.Fatal("expected an error for an unknown server")
+	if !errors.Is(cmdErr, ssh.ErrServerNotFound) {
+		t.Fatalf("Run returned %v, want the server lookup error", cmdErr)
 	}
 	if !IsReported(cmdErr) {
 		t.Error("a --json failure must be marked as reported")
@@ -564,165 +698,173 @@ func TestCmdExecJSONUnknownServerIsJSON(t *testing.T) {
 		t.Errorf("stderr = %q, want empty in --json mode", stderr)
 	}
 
-	var env struct {
-		OK        bool   `json:"ok"`
-		Error     string `json:"error"`
-		ErrorKind string `json:"error_kind"`
-	}
+	var env remoteFailureJSON
 	if err := json.Unmarshal([]byte(stdout), &env); err != nil {
 		t.Fatalf("stdout is not a single JSON document: %v\n%s", err, stdout)
 	}
-	if env.OK || !strings.Contains(env.Error, "ghost") {
-		t.Errorf("envelope = %+v, want ok=false and the unknown server id", env)
+	if want := "server 'ghost': ssh: server not found in configuration: ghost"; env.OK || env.Error != want {
+		t.Errorf("envelope = %+v, want ok=false and error %q", env, want)
 	}
-	if env.ErrorKind != string(types.ErrKindConfigInvalid) {
+	if env.ErrorKind != types.ErrKindConfigInvalid {
 		t.Errorf("error_kind = %q, want %q", env.ErrorKind, types.ErrKindConfigInvalid)
 	}
-}
-
-func TestCmdExecVerboseWritesTimingsToStderr(t *testing.T) {
-	withTempConfigDir(t)
-	port := closedPort(t)
-	storeServer(t, "web", "127.0.0.1", port, "deploy")
-
-	var cmdErr error
-	stdout, stderr := captureBoth(t, func() {
-		cmdErr = cmdExec([]string{"--server", "web", "--command", "uptime", "--verbose", "--connect-timeout", "2"})
-	})
-
-	if cmdErr == nil {
-		t.Fatal("expected the refused connection to fail")
+	if env.Result != nil || env.Diagnostics != nil {
+		t.Errorf("unexpected result or diagnostics for an unknown server: %s", stdout)
 	}
-	if stdout != "" {
-		t.Errorf("stdout = %q, want empty; diagnostics must never pollute command stdout", stdout)
-	}
-	for _, want := range []string{"[ssh-skill] exec", "stage=", "dial=", "total=", "retries=", "error_kind="} {
-		if !strings.Contains(stderr, want) {
-			t.Errorf("verbose stderr = %q, want it to contain %q", stderr, want)
-		}
-	}
-	if strings.Count(stderr, "[ssh-skill]") != 1 {
-		t.Errorf("verbose stderr = %q, want exactly one diagnostics line", stderr)
+	if _, err := os.Stat(filepath.Join(dir, "audit.log")); !os.IsNotExist(err) {
+		t.Errorf("audit.log stat = %v, want no audit log for an unknown server", err)
 	}
 }
 
-func TestCmdTestFailurePrintedOnce(t *testing.T) {
-	withTempConfigDir(t)
-	port := closedPort(t)
-	storeServer(t, "db", "127.0.0.1", port, "deploy")
-
-	var cmdErr error
-	stdout, stderr := captureBoth(t, func() {
-		cmdErr = cmdTest([]string{"--server", "db", "--connect-timeout", "2", "--verbose"})
-	})
-
-	if cmdErr == nil {
-		t.Fatal("expected the refused connection to fail")
-	}
-	if !IsReported(cmdErr) {
-		t.Error("cmdTest already printed the FAILED line; the error must be marked as reported")
-	}
-	if stdout != "" {
-		t.Errorf("stdout = %q, want empty on failure", stdout)
-	}
-	if got := strings.Count(stderr, "FAILED"); got != 1 {
-		t.Errorf("stderr contains %d FAILED lines, want exactly 1:\n%s", got, stderr)
-	}
-	if !strings.Contains(stderr, "deploy@127.0.0.1:") {
-		t.Errorf("stderr = %q, want the user@host:port target", stderr)
-	}
+type remoteFailureJSON struct {
+	OK          bool                  `json:"ok"`
+	Error       string                `json:"error"`
+	ErrorKind   types.ErrorKind       `json:"error_kind"`
+	Diagnostics *types.DiagnosticInfo `json:"diagnostics"`
+	Result      json.RawMessage       `json:"result"`
 }
 
-func TestCmdTestJSONFailureIsStructuredAndSilent(t *testing.T) {
-	withTempConfigDir(t)
+func TestRunRemoteConnectionRefused(t *testing.T) {
+	dir := withTempConfigDir(t)
 	port := closedPort(t)
-	storeServer(t, "db", "127.0.0.1", port, "deploy")
+	const id, host, user = "web", "127.0.0.1", "deploy"
+	const command, remote = "uptime", "/tmp/payload.txt"
+	storeServer(t, id, host, port, user)
 
-	var cmdErr error
-	stdout, stderr := captureBoth(t, func() {
-		cmdErr = cmdTest([]string{"--server", "db", "--json", "--connect-timeout", "2"})
-	})
-
-	if cmdErr == nil {
-		t.Fatal("expected the refused connection to fail")
-	}
-	if !IsReported(cmdErr) {
-		t.Error("a --json failure must be marked as reported")
-	}
-	if stderr != "" {
-		t.Errorf("stderr = %q, want the FAILED line suppressed in --json mode", stderr)
-	}
-
-	var env struct {
-		OK        bool              `json:"ok"`
-		Error     string            `json:"error"`
-		ErrorKind string            `json:"error_kind"`
-		Result    *types.TestResult `json:"result"`
-	}
-	if err := json.Unmarshal([]byte(stdout), &env); err != nil {
-		t.Fatalf("stdout is not a single JSON document: %v\n%s", err, stdout)
-	}
-	if env.OK || env.Error == "" || env.ErrorKind == "" {
-		t.Errorf("envelope = %+v, want ok=false with an error and kind", env)
-	}
-	if env.Result == nil || env.Result.ServerID != "db" || env.Result.Port != port {
-		t.Errorf("result = %+v, want the tested server", env.Result)
-	}
-}
-
-func TestAuditEntriesCoverAllCommands(t *testing.T) {
-	withTempConfigDir(t)
-	port := closedPort(t)
-	storeServer(t, "web", "127.0.0.1", port, "deploy")
-
-	local := filepath.Join(t.TempDir(), "payload.txt")
-	if err := os.WriteFile(local, []byte("payload"), 0o600); err != nil {
+	files := t.TempDir()
+	source := filepath.Join(files, "payload.txt")
+	if err := os.WriteFile(source, []byte("payload"), 0o600); err != nil {
 		t.Fatalf("write local file: %v", err)
 	}
 
-	captureBoth(t, func() {
-		_ = cmdExec([]string{"--server", "web", "--command", "uptime", "--json", "--connect-timeout", "2"})
-		_ = cmdTest([]string{"--server", "web", "--json", "--connect-timeout", "2"})
-		_ = cmdUpload([]string{"--server", "web", "--local", local, "--remote", "/tmp/payload.txt", "--json", "--connect-timeout", "2"})
-		_ = cmdDownload([]string{"--server", "web", "--remote", "/tmp/payload.txt", "--local", filepath.Join(t.TempDir(), "payload.txt"), "--json", "--connect-timeout", "2"})
-	})
+	execArgs := []string{"--command", command}
+	uploadArgs := []string{"--local", source, "--remote", remote}
+	downloadArgs := []string{"--local", filepath.Join(files, "download.txt"), "--remote", remote}
+	cases := []struct {
+		action, mode string
+		args         []string
+		wantExitCode int
+	}{
+		{"exec", "plain", execArgs, -1},
+		{"exec", "verbose", execArgs, -1},
+		{"exec", "json", execArgs, -1},
+		{"test", "verbose", nil, -1},
+		{"test", "json", nil, -1},
+		{"upload", "json", uploadArgs, 0},
+		{"download", "json", downloadArgs, 0},
+	}
+	wantHost := hostPort(host, port)
+	for i, tc := range cases {
+		t.Run(tc.action+"/"+tc.mode, func(t *testing.T) {
+			args := []string{"ssh-skill", tc.action, "--server", id, "--connect-timeout", "2"}
+			args = append(args, tc.args...)
+			if tc.mode != "plain" {
+				args = append(args, "--verbose")
+			}
+			if tc.mode == "json" {
+				args = append(args, "--json")
+			}
+			var cmdErr error
+			stdout, stderr := captureBoth(t, func() { cmdErr = Run(args) })
+			if !errors.Is(cmdErr, ssh.ErrConnectFailed) {
+				t.Fatalf("Run returned %v, want a connection failure", cmdErr)
+			}
+			if want := tc.mode == "json" || tc.action == "test"; IsReported(cmdErr) != want {
+				t.Errorf("IsReported = %v, want %v", IsReported(cmdErr), want)
+			}
 
-	byAction := map[string]types.AuditEntry{}
-	for _, entry := range readAuditEntries(t) {
-		byAction[entry.Action] = entry
-	}
+			entries := readAuditEntries(t, dir)
+			if len(entries) != i+1 {
+				t.Fatalf("audit entries = %d, want %d after this call", len(entries), i+1)
+			}
+			entry := entries[i]
+			if entry.Action != tc.action || entry.ServerID != id || entry.ServerHost != wantHost || entry.ExitCode != tc.wantExitCode {
+				t.Errorf("unexpected audit identity or exit code: %+v", entry)
+			}
+			if entry.ErrorKind != types.ErrKindNetworkDisconnected || entry.ErrorMessage == "" || entry.RetryCount != 0 {
+				t.Errorf("unexpected audit failure fields: %+v", entry)
+			}
+			if _, err := time.Parse(time.RFC3339, entry.Timestamp); err != nil {
+				t.Errorf("invalid audit timestamp: %v", err)
+			}
+			if tc.action == "exec" && entry.Command != command {
+				t.Errorf("audit command = %q, want %q", entry.Command, command)
+			}
+			if (tc.action == "upload" || tc.action == "download") && entry.Path != remote {
+				t.Errorf("audit path = %q, want %q", entry.Path, remote)
+			}
 
-	wantHost := hostPort("127.0.0.1", port)
-	for _, action := range []string{"exec", "test", "upload", "download"} {
-		entry, ok := byAction[action]
-		if !ok {
-			t.Fatalf("no audit entry for action %q (got %v)", action, byAction)
-		}
-		if entry.ServerID != "web" {
-			t.Errorf("%s audit server_id = %q, want web", action, entry.ServerID)
-		}
-		if entry.ServerHost != wantHost {
-			t.Errorf("%s audit server_host = %q, want %q", action, entry.ServerHost, wantHost)
-		}
-		if entry.ErrorKind == "" {
-			t.Errorf("%s audit error_kind is empty for a failed operation", action)
-		}
-		if entry.Timestamp == "" {
-			t.Errorf("%s audit timestamp is empty", action)
-		}
+			if tc.mode != "verbose" && stderr != "" {
+				t.Errorf("stderr = %q, want empty", stderr)
+			}
+			if tc.mode == "json" {
+				checkRefusedJSON(t, stdout, cmdErr, entry, host, port, user)
+				return
+			}
+			if stdout != "" {
+				t.Errorf("stdout = %q, want empty on text failure", stdout)
+			}
+			if tc.mode == "verbose" {
+				for _, want := range []string{"[ssh-skill] " + tc.action, "stage=connect", "dial=", "total=", "retries=0", "error_kind=network_disconnected"} {
+					if !strings.Contains(stderr, want) {
+						t.Errorf("verbose stderr = %q, missing %q", stderr, want)
+					}
+				}
+				if strings.Count(stderr, "[ssh-skill]") != 1 {
+					t.Errorf("stderr = %q, want exactly one diagnostics line", stderr)
+				}
+			}
+			if tc.action == "test" {
+				want := "Connection to " + id + " (" + user + "@" + wantHost + ") FAILED: "
+				if strings.Count(stderr, "FAILED") != 1 || !strings.Contains(stderr, want) {
+					t.Errorf("stderr = %q, want one %q line", stderr, want)
+				}
+			}
+		})
 	}
+}
 
-	if got := byAction["exec"].Command; got != "uptime" {
-		t.Errorf("exec audit command = %q, want uptime", got)
+func checkRefusedJSON(t *testing.T, stdout string, cmdErr error, entry types.AuditEntry, host string, port int, user string) {
+	t.Helper()
+	var env remoteFailureJSON
+	if err := json.Unmarshal([]byte(stdout), &env); err != nil {
+		t.Fatalf("stdout is not a single JSON document: %v\n%s", err, stdout)
 	}
-	if got := byAction["exec"].RetryCount; got != 0 {
-		t.Errorf("exec audit retry_count = %d, want 0 (a refused connection is not retried)", got)
+	if env.OK || env.Error != cmdErr.Error() || env.ErrorKind != types.ErrKindNetworkDisconnected {
+		t.Errorf("unexpected JSON failure: %s", stdout)
 	}
-	if got := byAction["upload"].Path; got != "/tmp/payload.txt" {
-		t.Errorf("upload audit path = %q, want /tmp/payload.txt", got)
+	if env.Diagnostics == nil || env.Diagnostics.Stage != "connect" || env.Diagnostics.RetryCount != 0 || env.Diagnostics.ErrorMessage != entry.ErrorMessage {
+		t.Errorf("unexpected JSON diagnostics: %+v", env.Diagnostics)
 	}
-	if got := byAction["download"].Path; got != "/tmp/payload.txt" {
-		t.Errorf("download audit path = %q, want /tmp/payload.txt", got)
+	var result struct {
+		ServerID    string                `json:"server_id"`
+		Command     string                `json:"command"`
+		ExitCode    int                   `json:"exit_code"`
+		Host        string                `json:"host"`
+		Port        int                   `json:"port"`
+		User        string                `json:"user"`
+		Path        string                `json:"path"`
+		Diagnostics *types.DiagnosticInfo `json:"diagnostics"`
+	}
+	if err := json.Unmarshal(env.Result, &result); err != nil {
+		t.Fatalf("invalid JSON result: %v\n%s", err, stdout)
+	}
+	if result.ServerID != entry.ServerID || !reflect.DeepEqual(result.Diagnostics, env.Diagnostics) {
+		t.Errorf("unexpected JSON result identity or diagnostics: %s", env.Result)
+	}
+	switch entry.Action {
+	case "exec":
+		if result.Command != entry.Command || result.ExitCode != entry.ExitCode {
+			t.Errorf("unexpected exec result: %s", env.Result)
+		}
+	case "test":
+		if result.Host != host || result.Port != port || result.User != user {
+			t.Errorf("unexpected test target: %s", env.Result)
+		}
+	case "upload", "download":
+		if result.Path != entry.Path {
+			t.Errorf("unexpected transfer path: %s", env.Result)
+		}
 	}
 }
 
@@ -1053,7 +1195,7 @@ func TestVaultInitIdempotentPreservesEncryptedFields(t *testing.T) {
 	wantKey := snapshotFile(t, keyPath)
 
 	out := captureStdout(t, func() {
-		if err := cmdVault([]string{"init"}); err != nil {
+		if err := Run([]string{"ssh-skill", "vault", "init"}); err != nil {
 			t.Fatalf("repeated vault init: %v", err)
 		}
 	})
@@ -1163,4 +1305,146 @@ func TestSubcommandHelpAndUnknownFlagsDoNotExecute(t *testing.T) {
 			assertDirEmpty(t, dir)
 		})
 	}
+}
+
+func TestCmdAddJumpServerFlags(t *testing.T) {
+	t.Run("missing one flag leaves vault untouched", func(t *testing.T) {
+		cases := [][]string{
+			{"--jumpserver-asset", "10.0.0.10"},
+			{"--jumpserver-system-user", "ops"},
+		}
+		for _, jumpArgs := range cases {
+			dir := withTempConfigDir(t)
+			args := append([]string{
+				"--id", "js", "--host", "jumpserver.example.com",
+				"--auth-type", "password", "--password", "s3cret",
+			}, jumpArgs...)
+			err := cmdAdd(args)
+			if err == nil || !strings.Contains(err.Error(), "must be provided together") {
+				t.Fatalf("cmdAdd(%v) error = %v, want paired flag error", args, err)
+			}
+			assertDirEmpty(t, dir)
+		}
+	})
+
+	t.Run("rejects invalid username separators before loading vault", func(t *testing.T) {
+		dir := withTempConfigDir(t)
+		err := cmdAdd([]string{
+			"--id", "js", "--host", "jumpserver.example.com",
+			"--user", "alice@corp", "--auth-type", "agent",
+			"--jumpserver-asset", "10.0.0.10",
+			"--jumpserver-system-user", "ops#1",
+		})
+		if err == nil || !errors.Is(err, ssh.ErrConfigInvalid) {
+			t.Fatalf("cmdAdd error = %v, want ErrConfigInvalid", err)
+		}
+		assertDirEmpty(t, dir)
+	})
+
+	t.Run("default and explicit ports", func(t *testing.T) {
+		dir := withTempConfigDir(t)
+		base := []string{
+			"--host", "jumpserver.example.com",
+			"--user", "alice",
+			"--auth-type", "password",
+			"--password", "s3cret",
+			"--jumpserver-asset", "10.0.0.10",
+			"--jumpserver-system-user", "ops",
+		}
+		if err := cmdAdd(append([]string{"--id", "js-default"}, base...)); err != nil {
+			t.Fatalf("cmdAdd default port: %v", err)
+		}
+		if err := cmdAdd(append([]string{"--id", "js-explicit", "--port", "2200"}, base...)); err != nil {
+			t.Fatalf("cmdAdd explicit port: %v", err)
+		}
+		if err := cmdAdd(append([]string{"--id", "js-zero", "--port", "0"}, base...)); err != nil {
+			t.Fatalf("cmdAdd zero port: %v", err)
+		}
+
+		raw, err := os.ReadFile(filepath.Join(dir, "servers.json.age"))
+		if err != nil {
+			t.Fatalf("read vault: %v", err)
+		}
+		if strings.Contains(string(raw), "s3cret") {
+			t.Fatal("plaintext password leaked into vault file on disk")
+		}
+
+		app, err := Load()
+		if err != nil {
+			t.Fatalf("Load: %v", err)
+		}
+		byID := map[string]types.ServerConfig{}
+		for _, s := range app.Vault.Servers {
+			byID[s.ID] = s
+		}
+		for id, wantPort := range map[string]int{
+			"js-default":  2222,
+			"js-explicit": 2200,
+			"js-zero":     2222,
+		} {
+			s, ok := byID[id]
+			if !ok {
+				t.Fatalf("server %q missing after vault reload", id)
+			}
+			if s.Port != wantPort {
+				t.Errorf("%s port = %d, want %d", id, s.Port, wantPort)
+			}
+			if s.Host != "jumpserver.example.com" || s.User != "alice" {
+				t.Errorf("%s target = %s@%s, want alice@jumpserver.example.com", id, s.User, s.Host)
+			}
+			if s.JumpServer == nil || s.JumpServer.Asset != "10.0.0.10" || s.JumpServer.SystemUser != "ops" {
+				t.Errorf("%s JumpServer = %+v, want asset 10.0.0.10 and system user ops", id, s.JumpServer)
+			}
+			if s.Auth.Method != types.AuthPassword || s.Auth.EncryptedPassword == "" || s.Auth.EncryptedPassword == "s3cret" {
+				t.Errorf("%s auth = %+v, want encrypted password", id, s.Auth)
+			}
+			plain, err := decryptField(app.VaultKey, s.Auth.EncryptedPassword)
+			if err != nil || plain != "s3cret" {
+				t.Errorf("%s decrypted password = %q, err=%v, want s3cret", id, plain, err)
+			}
+		}
+	})
+
+	t.Run("resolveServer decrypts and deep-copies JumpServer", func(t *testing.T) {
+		withTempConfigDir(t)
+		if err := cmdAdd([]string{
+			"--id", "js", "--host", "jumpserver.example.com",
+			"--user", "alice", "--auth-type", "password", "--password", "s3cret",
+			"--jumpserver-asset", "10.0.0.10", "--jumpserver-system-user", "ops",
+		}); err != nil {
+			t.Fatalf("cmdAdd: %v", err)
+		}
+		app, err := Load()
+		if err != nil {
+			t.Fatalf("Load: %v", err)
+		}
+		stored := app.Vault.Servers[0]
+		if stored.JumpServer == nil {
+			t.Fatal("stored JumpServer config is nil")
+		}
+		encryptedPassword := stored.Auth.EncryptedPassword
+
+		cfg, err := resolveServer(app, "js")
+		if err != nil {
+			t.Fatalf("resolveServer: %v", err)
+		}
+		if cfg.Auth.EncryptedPassword != "s3cret" {
+			t.Errorf("resolved password = %q, want s3cret", cfg.Auth.EncryptedPassword)
+		}
+		if cfg.JumpServer == nil || cfg.JumpServer.Asset != "10.0.0.10" || cfg.JumpServer.SystemUser != "ops" {
+			t.Fatalf("resolved JumpServer = %+v, want asset 10.0.0.10 and system user ops", cfg.JumpServer)
+		}
+		if cfg.JumpServer == stored.JumpServer || cfg.JumpServer == app.Vault.Servers[0].JumpServer {
+			t.Fatal("JumpServer pointer is shared with the vault; caller writes would corrupt app.Vault")
+		}
+
+		cfg.JumpServer.Asset = "mutated-asset"
+		cfg.JumpServer.SystemUser = "mutated-user"
+		if got := app.Vault.Servers[0]; got.JumpServer.Asset != "10.0.0.10" || got.JumpServer.SystemUser != "ops" {
+			t.Errorf("vault JumpServer was mutated: %+v", got.JumpServer)
+		}
+		if got := app.Vault.Servers[0]; got.Auth.EncryptedPassword != encryptedPassword {
+			t.Errorf("vault password was mutated: %q", got.Auth.EncryptedPassword)
+		}
+	})
 }

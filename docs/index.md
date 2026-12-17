@@ -2,7 +2,7 @@
 title: ssh-skill 文档索引
 description: ssh-skill 的文档导航枢纽，按角色和主题组织所有项目文档的入口
 doc_type: reference
-last_updated: 2026-12-02
+last_updated: 2026-12-17
 audience: [所有开发者, AI Agent]
 ---
 
@@ -66,6 +66,7 @@ docs/
 | AES-256-GCM | [`security.md#加密方案`](./security.md#加密方案) |
 | Argon2id 密钥派生 | [`security.md#加密方案`](./security.md#加密方案) |
 | 审计日志（JSONL） | [`security.md#审计日志`](./security.md#审计日志) |
+| 独立 JumpServer 网关与动态目标 | [`cli-reference.md#jumpserver`](./cli-reference.md#jumpserver) |
 | 分层架构（UI → CLI → Service → Config → Types） | [`architecture.md#分层结构`](./architecture.md#分层结构) |
 | 目标服务器校验 | [`security.md#目标校验`](./security.md#目标校验) |
 | 主机密钥固定（TOFU known_hosts） | [`security.md#主机密钥校验`](./security.md#主机密钥校验) |

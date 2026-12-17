@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"os"
 	"path"
 	"path/filepath"
@@ -52,10 +51,9 @@ func withSFTPDefaults(cfg SFTPConfig) SFTPConfig {
 // newSFTPClient creates an SFTP client with concurrent reads/writes and the
 // configured packet size and per-file concurrency. The subsystem handshake is
 // bounded by ctx: the connection is closed when ctx expires or is torn down, so
-// a blocked sftp.NewClient cannot outlive the transfer deadline.
-func newSFTPClient(ctx context.Context, conn *Client, sftpCfg SFTPConfig) (*sftp.Client, error) {
-	cfg := withSFTPDefaults(sftpCfg)
-
+// a blocked sftp.NewClient cannot outlive the transfer deadline. The caller
+// must have applied the SFTP defaults.
+func newSFTPClient(ctx context.Context, conn *Client, cfg SFTPConfig) (*sftp.Client, error) {
 	opts := []sftp.ClientOption{
 		sftp.UseConcurrentWrites(true),
 		sftp.UseConcurrentReads(true),
@@ -131,8 +129,7 @@ func uploadFile(sftpClient *sftp.Client, localPath, remotePath string, onProgres
 	}
 
 	src := &progressReader{r: localFile, m: newProgressMeter(localInfo.Size(), onProgress, progress.mark)}
-	buf := make([]byte, transferBufferSize)
-	written, err := io.CopyBuffer(remoteFile, src, buf)
+	written, err := remoteFile.ReadFrom(src)
 	if err != nil {
 		_ = remoteFile.Close()
 		return written, fmt.Errorf("transfer: %w", err)

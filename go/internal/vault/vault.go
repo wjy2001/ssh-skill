@@ -4,7 +4,6 @@ import (
 	"crypto/aes"
 	"crypto/cipher"
 	"crypto/rand"
-	"crypto/sha256"
 	"errors"
 	"fmt"
 	"io"
@@ -112,24 +111,4 @@ func GenerateRandomKey() ([]byte, error) {
 		return nil, fmt.Errorf("vault: generate key: %w", err)
 	}
 	return key, nil
-}
-
-// HashKey returns the SHA-256 hash of a key, used for integrity checks.
-func HashKey(key []byte) []byte {
-	h := sha256.Sum256(key)
-	return h[:]
-}
-
-// ValidateKeyHash checks whether the stored hash matches the key's hash.
-func ValidateKeyHash(key, storedHash []byte) bool {
-	computed := HashKey(key)
-	if len(storedHash) != len(computed) {
-		return false
-	}
-	// Constant-time comparison.
-	var diff byte
-	for i := range computed {
-		diff |= computed[i] ^ storedHash[i]
-	}
-	return diff == 0
 }

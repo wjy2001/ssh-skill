@@ -31,6 +31,10 @@ var (
 	ErrHostKeyMismatch  = errors.New("ssh: host key mismatch")
 	ErrAuthFailed       = errors.New("ssh: authentication failed")
 	ErrConfigInvalid    = errors.New("ssh: invalid configuration")
+	ErrSessionClosed    = errors.New("ssh: session closed before command completed")
+
+	ErrJumpServerPrepare = errors.New("ssh: jumpserver session preparation failed")
+	ErrJumpServerProbe   = errors.New("ssh: jumpserver shell probe failed")
 )
 
 // sftpFxInvalidFilename is draft-ietf-secsh-filexfer-13 status code 20.
@@ -145,6 +149,9 @@ func ClassifyError(err error) (types.ErrorKind, bool) {
 
 	var openErr *ssh.OpenChannelError
 	if errors.As(err, &openErr) {
+		return types.ErrKindProtocol, false
+	}
+	if errors.Is(err, ErrSessionClosed) || errors.Is(err, ErrJumpServerPrepare) || errors.Is(err, ErrJumpServerProbe) {
 		return types.ErrKindProtocol, false
 	}
 

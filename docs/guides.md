@@ -2,7 +2,7 @@
 title: 操作指南
 description: ssh-skill 的 Claude Code 集成、部署、CI/CD 和排错指南
 doc_type: how-to
-last_updated: 2026-12-02
+last_updated: 2026-12-17
 audience: [日常使用者, DevOps, 维护者]
 ---
 
@@ -29,7 +29,7 @@ audience: [日常使用者, DevOps, 维护者]
 **禁止** agent 为安装目的执行 `git clone` / 下载 zipball / 拉取 `go/` 等全量树。
 
 用户复制的短提示词不用随安装细节变更而更新；改 `install/PROMPT.md` / `scripts/install-skill.*` 即可实时生效。
-详见 [`README.md`](../README.md) 与 [`getting-started.md`](./getting-started.md)。
+详见 [`README.md`](../README.md) 与 [`getting-started.md`](./getting-started.md)。仓库提供 Windows/Linux/macOS amd64 预编译二进制；本次仅 Windows 实机运行验证，其他平台未实机运行验证。
 
 全局落点：
 
@@ -59,13 +59,13 @@ Claude Code 会通过技能 / 受控 Bash 调用 `ssh-skill` CLI；此时由 **C
 技能与 CLI 相关的安全约束：
 
 1. **审批要求**：审批仅在通过 Claude Code skill / 受控 Bash 调用时由平台策略触发；**裸 `ssh-skill` 二进制本身没有内置审批门**。
-2. **服务器预配置**：不能连接未通过 `ssh-skill add` 添加的服务器。
-3. **凭证不离开本机**：密码等敏感字段经 AES-256-GCM 加密后落盘（详见 [`security.md`](./security.md)）。
-4. **审计追踪**：`exec` / `upload` / `download` / `test` 都会写 `~/.ssh-skill/audit.log`（含 `action`、`error_kind`、`error_message`、`retry_count`）；`add` / `remove` / `list` / `vault init` 不写审计。
+2. **目标与授权**：普通服务器与旧单资产 JumpServer 必须通过 `ssh-skill add` 预配置；独立 JumpServer 网关通过 `ssh-skill jumpserver add` 配置一次（`--api-url` 只在 `add` 指定；`accounts` 需网关配置该同主机受信 HTTPS 地址，支持完整名称/IP/UUID，只返回有 `connect`/`all` 权限的 SSH 账号），每次 `assets`/`test`/`exec`/`accounts` 由 JumpServer/KoKo 实时授权，资产与账号不写入 Vault；用户已明确指定目标身份时无需反复确认，目标或权限身份不清时先询问，不猜测、不切换路径、不自动连接其他资产、不探测性试登。
+3. **凭证不离开本机**：密码等敏感字段经 AES-256-GCM 加密后落盘（详见 [`security.md`](./security.md)）。独立网关只保存登录凭据（及可选同主机受信 HTTPS `--api-url`），`--from-server` 复制旧单资产记录的 KoKo 地址/端口、登录用户与加密密码字段，旧记录保留且不自动同步。
+4. **审计追踪**：`exec` / `upload` / `download` / `test` 都会写 `~/.ssh-skill/audit.log`（含 `action`、`error_kind`、`error_message`、`retry_count`）；独立网关的 `jumpserver test`/`jumpserver exec` 进入执行后才写并使用 `test`/`exec` 动作，`server_id` 为 `jumpserver:<gatewayID>:<hex(SHA256(canonicalIP + "\x00" + systemUser)[:12])>`，exec 的 `command` 固定 `[redacted]`，不记录明文资产或系统用户；旧 `--server`/旧单资产入口保持服务器 ID 与明文命令。`add` / `remove` / `list` / `vault init` / `jumpserver add` / `jumpserver list` / `jumpserver remove` / `jumpserver assets` / `jumpserver accounts` 不写审计。
 
 ### 诊断规则
 
-1. **`ssh-skill test` 优先**：诊断连接问题时，始终先用 `ssh-skill test --server <id>`。它使用与 `exec` 完全相同的认证、加密和 SSH 协议栈。
+1. **`ssh-skill test` 优先**：诊断普通服务器或旧单资产 JumpServer 问题时，先用 `ssh-skill test --server <id>`；诊断独立网关目标时，先用 `ssh-skill jumpserver test --id <gateway> --asset <唯一完整名称或IP> --user <系统账号>`。它们分别使用与对应 `exec` 相同的认证、加密和 SSH/会话协议栈。
 2. **辅助工具仅在 `ssh-skill` 失败后使用**：`ssh-skill test` 失败后，才用 `ping`、`nslookup` 等工具缩小原因范围（网络 vs 认证 vs 服务端）。但绝不用它们推翻一次成功的 `ssh-skill test`。
 
 ## 部署

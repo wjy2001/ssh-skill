@@ -30,17 +30,35 @@ type BastionConfig struct {
 	Auth AuthConfig `json:"auth"`
 }
 
+// JumpServerConfig describes a JumpServer SSH gateway (KoKo) direct-login target.
+type JumpServerConfig struct {
+	Asset      string `json:"asset"`
+	SystemUser string `json:"system_user"`
+}
+
+// JumpServerEntry stores a gateway login without binding it to an asset.
+type JumpServerEntry struct {
+	APIURL string     `json:"api_url,omitempty"`
+	ID     string     `json:"id"`
+	Name   string     `json:"name"`
+	Host   string     `json:"host"`
+	Port   int        `json:"port"`
+	User   string     `json:"user"`
+	Auth   AuthConfig `json:"auth"`
+}
+
 // ServerConfig represents a configured remote server.
 // This is the persistent entity stored in the encrypted vault.
 type ServerConfig struct {
-	ID      string         `json:"id"`
-	Name    string         `json:"name"`
-	Host    string         `json:"host"`
-	Port    int            `json:"port"`
-	User    string         `json:"user"`
-	Auth    AuthConfig     `json:"auth"`
-	Bastion *BastionConfig `json:"bastion,omitempty"`
-	Tags    []string       `json:"tags,omitempty"`
+	ID         string            `json:"id"`
+	Name       string            `json:"name"`
+	Host       string            `json:"host"`
+	Port       int               `json:"port"`
+	User       string            `json:"user"`
+	Auth       AuthConfig        `json:"auth"`
+	Bastion    *BastionConfig    `json:"bastion,omitempty"`
+	JumpServer *JumpServerConfig `json:"jumpserver,omitempty"`
+	Tags       []string          `json:"tags,omitempty"`
 
 	// KnownHostsPath, when set, pins this server's host key to the given
 	// known_hosts file (auto-trust on first connect, reject changes after).
@@ -83,21 +101,29 @@ type DiagnosticInfo struct {
 	Timings      StageTimings `json:"timings"`
 }
 
-// TestResult is the structured result of a connection test.
+// ModeJumpServer is the TestResult.Mode value for JumpServer gateway entries.
+const ModeJumpServer = "jumpserver"
+
+// TestResult is the structured result of a connection test. Mode,
+// TargetAsset and TargetSystemUser are only set for JumpServer entries.
 type TestResult struct {
-	ServerID    string          `json:"server_id"`
-	Host        string          `json:"host"`
-	Port        int             `json:"port"`
-	User        string          `json:"user"`
-	OK          bool            `json:"ok"`
-	DurationMs  int64           `json:"duration_ms"`
-	Diagnostics *DiagnosticInfo `json:"diagnostics,omitempty"`
+	ServerID         string          `json:"server_id"`
+	Host             string          `json:"host"`
+	Port             int             `json:"port"`
+	User             string          `json:"user"`
+	OK               bool            `json:"ok"`
+	DurationMs       int64           `json:"duration_ms"`
+	Mode             string          `json:"mode,omitempty"`
+	TargetAsset      string          `json:"target_asset,omitempty"`
+	TargetSystemUser string          `json:"target_system_user,omitempty"`
+	Diagnostics      *DiagnosticInfo `json:"diagnostics,omitempty"`
 }
 
 // Vault is the encrypted storage container holding all server configurations.
 type Vault struct {
-	Version int            `json:"version"`
-	Servers []ServerConfig `json:"servers"`
+	Version     int               `json:"version"`
+	Servers     []ServerConfig    `json:"servers"`
+	JumpServers []JumpServerEntry `json:"jumpservers,omitempty"`
 }
 
 // ExecResult is the result of executing a command on a remote server.

@@ -128,17 +128,6 @@ func newClient(primary, bastion *ssh.Client, keepAlive KeepAliveConfig) *Client 
 	return c
 }
 
-// FindServer looks up a server configuration by ID in the vault.
-// Returns ErrServerNotFound if the server is not found.
-func FindServer(vault *types.Vault, serverID string) (*types.ServerConfig, error) {
-	for i := range vault.Servers {
-		if vault.Servers[i].ID == serverID {
-			return &vault.Servers[i], nil
-		}
-	}
-	return nil, fmt.Errorf("%w: %s", ErrServerNotFound, serverID)
-}
-
 // defaultHostKeyCallback returns a callback that accepts any host key the
 // first time a host is seen, then rejects key changes on subsequent connects.
 // New hosts are auto-trusted (no interactive prompt blocks automation) while a
@@ -255,7 +244,19 @@ func ConnectWithDiagnostics(ctx context.Context, cfg *types.ServerConfig, opts C
 	if cfg == nil {
 		return nil, diag, fmt.Errorf("%w: nil server config", ErrConfigInvalid)
 	}
-	targetAddr, err := buildAddress(cfg.Host, cfg.Port)
+	if cfg.Bastion != nil && cfg.JumpServer != nil {
+		return nil, diag, fmt.Errorf("%w: bastion and jumpserver are mutually exclusive", ErrConfigInvalid)
+	}
+
+	sshUser := cfg.User
+	if cfg.JumpServer != nil {
+		formatted, formatErr := FormatJumpServerUsername(cfg.User, cfg.JumpServer.SystemUser, cfg.JumpServer.Asset)
+		if formatErr != nil {
+			return nil, diag, formatErr
+		}
+		sshUser = formatted
+	}
+	targetAddr, err := buildAddress(cfg.Host, EffectivePort(cfg))
 	if err != nil {
 		return nil, diag, err
 	}
@@ -271,7 +272,7 @@ func ConnectWithDiagnostics(ctx context.Context, cfg *types.ServerConfig, opts C
 	connectTimeout := opts.connectTimeout()
 	retryCfg := opts.retryConfig()
 	targetCfg := &ssh.ClientConfig{
-		User:            cfg.User,
+		User:            sshUser,
 		Auth:            authMethods,
 		HostKeyCallback: hostKey,
 		Timeout:         connectTimeout,

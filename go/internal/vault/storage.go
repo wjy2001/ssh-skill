@@ -32,7 +32,7 @@ func Save(path string, key []byte, vault *types.Vault) error {
 }
 
 // Load reads, decrypts, and unmarshals the vault from disk.
-// Returns nil and no error if the file does not exist (first run).
+// It returns an empty version 1 vault if the file does not exist.
 func Load(path string, key []byte) (*types.Vault, error) {
 	encrypted, err := os.ReadFile(path)
 	if err != nil {

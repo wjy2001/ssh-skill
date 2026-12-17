@@ -5,6 +5,7 @@ go 1.18
 require (
 	github.com/pkg/sftp v1.13.5
 	golang.org/x/crypto v0.17.0
+	golang.org/x/term v0.15.0
 )
 
 require (

@@ -27,38 +27,6 @@ import (
 	"ssh-skill/internal/types"
 )
 
-func TestFindServer(t *testing.T) {
-	vault := &types.Vault{
-		Servers: []types.ServerConfig{
-			{ID: "prod", Name: "Production", Host: "10.0.0.1"},
-			{ID: "staging", Name: "Staging", Host: "10.0.0.2"},
-		},
-	}
-
-	// Found.
-	srv, err := FindServer(vault, "prod")
-	if err != nil {
-		t.Fatalf("FindServer prod: %v", err)
-	}
-	if srv.Name != "Production" {
-		t.Fatalf("expected Production, got %s", srv.Name)
-	}
-
-	// Not found.
-	_, err = FindServer(vault, "nonexistent")
-	if err == nil {
-		t.Fatal("expected error for nonexistent server")
-	}
-}
-
-func TestFindServerEmptyVault(t *testing.T) {
-	vault := &types.Vault{Servers: []types.ServerConfig{}}
-	_, err := FindServer(vault, "any")
-	if err == nil {
-		t.Fatal("expected error for empty vault")
-	}
-}
-
 func TestBuildAuthMethodsPassword(t *testing.T) {
 	cfg := &types.ServerConfig{
 		User: "root",
@@ -164,33 +132,6 @@ func TestComputeKnownHostsPath(t *testing.T) {
 	}
 }
 
-func TestDefaultHostKeyCallbackAutoTrust(t *testing.T) {
-	dir := t.TempDir()
-	// knownhosts.New needs an existing file for a path — pass a path that does
-	// NOT exist yet, which is the common first-connect case, and ensure the
-	// callback creates it lazily.
-	khPath := filepath.Join(dir, "kh")
-	cb, err := defaultHostKeyCallback(khPath)
-	if err != nil {
-		t.Fatalf("defaultHostKeyCallback with missing file should lazily create it: %v", err)
-	}
-	if cb == nil {
-		t.Fatal("expected a non-nil callback")
-	}
-
-	addr := &net.TCPAddr{IP: net.ParseIP("203.0.113.9"), Port: 22}
-
-	// A real ed25519 key should succeed the first time and be pinned.
-	k := genTestKey(t)
-	if err := cb("newhost:22", addr, k.PublicKey()); err != nil {
-		t.Fatalf("auto-trust should accept new host key, got %v", err)
-	}
-	data, _ := os.ReadFile(khPath)
-	if !strings.Contains(string(data), "newhost") {
-		t.Fatalf("expected newhost pinned in known_hosts, got: %s", data)
-	}
-}
-
 // ===========================================================================
 // U1 TDD tests (B1 / B3 / B4 / B5).
 //
@@ -243,7 +184,7 @@ func TestTypesNoCryptoImport(t *testing.T) {
 // --- B1: TOFU + strict key-change rejection -------------------------------
 
 func TestHostKeyMismatchRejected(t *testing.T) {
-	khPath := filepath.Join(t.TempDir(), "known_hosts")
+	khPath := filepath.Join(t.TempDir(), "new-dir", "known_hosts")
 	cb, err := defaultHostKeyCallback(khPath)
 	if err != nil {
 		t.Fatalf("defaultHostKeyCallback: %v", err)
@@ -260,6 +201,10 @@ func TestHostKeyMismatchRejected(t *testing.T) {
 	}
 	if got := countKnownHostsLines(t, khPath); got != 1 {
 		t.Fatalf("known_hosts lines after first trust = %d, want 1", got)
+	}
+	wantLine := "mismatch.example " + strings.TrimSpace(string(ssh.MarshalAuthorizedKey(key1.PublicKey())))
+	if got := strings.TrimSpace(readFileOrEmpty(khPath)); got != wantLine {
+		t.Fatalf("known_hosts after first trust = %q, want %q", got, wantLine)
 	}
 
 	// Same key again: must keep working and must not duplicate the entry.
@@ -296,8 +241,7 @@ func TestHostKeyMismatchRejected(t *testing.T) {
 // stays on one address but presents a different host key on the second
 // connection, which must be rejected without appending the new key.
 func TestBastionHostKeyVerified(t *testing.T) {
-	targetAddr, stopTarget := startTestSSHServer(t)
-	defer stopTarget()
+	targetAddr := startScriptedExecServer(t, scriptedExecServerOpts{}).Addr
 
 	key1 := genTestKey(t)
 	key2 := genTestKey(t)
@@ -617,8 +561,7 @@ func TestKeepAliveWatchdogTimeoutAndRecovery(t *testing.T) {
 	})
 
 	t.Run("via bastion", func(t *testing.T) {
-		targetAddr, stopTarget := startTestSSHServer(t)
-		defer stopTarget()
+		targetAddr := startScriptedExecServer(t, scriptedExecServerOpts{}).Addr
 		// The bastion black-holes keepalive requests while the target is healthy,
 		// proving the watchdog is attached to the outermost (jump) connection.
 		bastion := startConfigurableSSHServer(t, testSSHServerOpts{
@@ -806,8 +749,7 @@ func TestConnectRetryDirectAndBastion(t *testing.T) {
 	})
 
 	t.Run("bastion transient failure retried", func(t *testing.T) {
-		targetAddr, stopTarget := startTestSSHServer(t)
-		defer stopTarget()
+		targetAddr := startScriptedExecServer(t, scriptedExecServerOpts{}).Addr
 		bastion := startConfigurableSSHServer(t, testSSHServerOpts{
 			directTCPIP: true,
 			failFirst:   1, // first bastion connection dies before its handshake completes
@@ -841,22 +783,25 @@ func TestConnectRetryDirectAndBastion(t *testing.T) {
 	})
 
 	t.Run("auth failure not retried", func(t *testing.T) {
-		srv := startConfigurableSSHServer(t, testSSHServerOpts{})
-		cfg := &types.ServerConfig{
-			Host: "127.0.0.1",
-			Port: portFromAddr(srv.Addr),
-			User: "testuser",
-			Auth: types.AuthConfig{Method: types.AuthPassword, EncryptedPassword: "wrong-password"},
-		}
-		_, _, err := ConnectWithDiagnostics(context.Background(), cfg, ConnectOptions{
+		srv := startConfigurableSSHServer(t, testSSHServerOpts{authDelay: 60 * time.Millisecond})
+		cfg := execConfig(srv.Addr)
+		cfg.Auth.EncryptedPassword = "wrong-password"
+		client, diag, err := ConnectWithDiagnostics(context.Background(), cfg, ConnectOptions{
 			ConnectTimeout: 3 * time.Second,
 			Retry:          RetryConfig{MaxAttempts: 3, BaseDelay: 20 * time.Millisecond, MaxDelay: 100 * time.Millisecond},
 		})
-		if err == nil {
-			t.Fatal("expected authentication failure")
+		if client != nil {
+			_ = client.Close()
+			t.Fatal("failed authentication returned a live client")
 		}
 		if !errors.Is(err, ErrAuthFailed) {
 			t.Fatalf("error = %v, want errors.Is(err, ErrAuthFailed)", err)
+		}
+		if diag == nil || diag.ErrorKind != types.ErrKindAuthFailed || diag.RetryCount != 0 {
+			t.Fatalf("diagnostics = %+v, want kind %q and zero retries", diag, types.ErrKindAuthFailed)
+		}
+		if diag.Timings.AuthMs < 50 {
+			t.Errorf("Timings.AuthMs = %d, want >= 50 (server delayed auth by 60ms)", diag.Timings.AuthMs)
 		}
 		if got := srv.AcceptCount(); got != 1 {
 			t.Errorf("server accepted %d connections, want 1 (auth failure must not be retried)", got)
@@ -1006,8 +951,7 @@ func TestWrapSentinelPreservesBothCauses(t *testing.T) {
 // TestBastionDiagnosticsDialTiming proves the bastion handshake dial time and
 // the tunneled dial time are accumulated into DialMs (previously always 0).
 func TestBastionDiagnosticsDialTiming(t *testing.T) {
-	targetAddr, stopTarget := startTestSSHServer(t)
-	defer stopTarget()
+	targetAddr := startScriptedExecServer(t, scriptedExecServerOpts{}).Addr
 	bastion := startConfigurableSSHServer(t, testSSHServerOpts{
 		directTCPIP:     true,
 		directDialDelay: 60 * time.Millisecond,
@@ -1035,41 +979,6 @@ func TestBastionDiagnosticsDialTiming(t *testing.T) {
 
 	if got := diag.Timings.DialMs; got < 50 {
 		t.Fatalf("Timings.DialMs = %d, want >= 50 (bastion dial + tunneled dial must be accumulated)", got)
-	}
-}
-
-// TestConnectFailureDiagnosticsAuthTiming proves AuthMs is recorded on the
-// failure path when the handshake fails after the host key callback.
-func TestConnectFailureDiagnosticsAuthTiming(t *testing.T) {
-	srv := startConfigurableSSHServer(t, testSSHServerOpts{authDelay: 60 * time.Millisecond})
-	cfg := &types.ServerConfig{
-		Host: "127.0.0.1",
-		Port: portFromAddr(srv.Addr),
-		User: "testuser",
-		Auth: types.AuthConfig{Method: types.AuthPassword, EncryptedPassword: "wrong-password"},
-	}
-	client, diag, err := ConnectWithDiagnostics(context.Background(), cfg, ConnectOptions{
-		ConnectTimeout: 3 * time.Second,
-		Retry:          RetryConfig{MaxAttempts: 1},
-	})
-	if client != nil {
-		_ = client.Close()
-		t.Fatal("failed connection returned a live client")
-	}
-	if err == nil {
-		t.Fatal("expected an authentication error")
-	}
-	if !errors.Is(err, ErrAuthFailed) {
-		t.Fatalf("error = %v, want errors.Is(err, ErrAuthFailed)", err)
-	}
-	if diag == nil {
-		t.Fatal("failed connection returned nil diagnostics")
-	}
-	if diag.ErrorKind != types.ErrKindAuthFailed {
-		t.Errorf("Diagnostics().ErrorKind = %q, want %q", diag.ErrorKind, types.ErrKindAuthFailed)
-	}
-	if diag.Timings.AuthMs < 50 {
-		t.Fatalf("Timings.AuthMs = %d, want >= 50 (server delayed auth by 60ms)", diag.Timings.AuthMs)
 	}
 }
 

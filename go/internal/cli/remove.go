@@ -28,16 +28,15 @@ func cmdRemove(args []string) error {
 		return err
 	}
 
-	for i, s := range app.Vault.Servers {
-		if s.ID == *id {
-			app.Vault.Servers = append(app.Vault.Servers[:i], app.Vault.Servers[i+1:]...)
-			if err := app.Save(); err != nil {
-				return err
-			}
-			fmt.Printf("Server '%s' removed.\n", *id)
-			return nil
-		}
+	i := app.serverIndex(*id)
+	if i < 0 {
+		return fmt.Errorf("server '%s' not found", *id)
 	}
 
-	return fmt.Errorf("server '%s' not found", *id)
+	app.Vault.Servers = append(app.Vault.Servers[:i], app.Vault.Servers[i+1:]...)
+	if err := app.Save(); err != nil {
+		return err
+	}
+	fmt.Printf("Server '%s' removed.\n", *id)
+	return nil
 }

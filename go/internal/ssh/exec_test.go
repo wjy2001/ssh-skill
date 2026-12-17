@@ -32,133 +32,9 @@ func shellCommand(cmdLine string) *exec.Cmd {
 	return exec.Command("/bin/sh", "-c", cmdLine)
 }
 
-// startTestSSHServer starts an in-process SSH server that authenticates with
-// password "testpass" and runs each requested command via /bin/sh -c.
-// Returns the listen address and a stop function. The server accepts one
-// session at a time; tests are short-lived.
-//
-// This avoids any external Docker dependency while exercising the full
-// SSH handshake, session.Run, stdout/stderr capture and ExitError path.
-func startTestSSHServer(t *testing.T) (addr string, stop func()) {
-	t.Helper()
-
-	pub, priv, err := ed25519.GenerateKey(nil)
-	if err != nil {
-		t.Fatalf("generate ed25519 host key: %v", err)
-	}
-	_ = pub
-
-	signer, err := ssh.NewSignerFromKey(priv)
-	if err != nil {
-		t.Fatalf("new signer: %v", err)
-	}
-
-	config := &ssh.ServerConfig{
-		PasswordCallback: func(c ssh.ConnMetadata, pass []byte) (*ssh.Permissions, error) {
-			if c.User() == "testuser" && string(pass) == "testpass" {
-				return nil, nil
-			}
-			return nil, fmt.Errorf("password rejected for %q", c.User())
-		},
-	}
-	config.AddHostKey(signer)
-
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("listen: %v", err)
-	}
-
-	done := make(chan struct{})
-	go func() {
-		for {
-			nConn, err := listener.Accept()
-			if err != nil {
-				return // listener closed
-			}
-			go func(conn net.Conn) {
-				defer conn.Close()
-				sconn, chans, reqs, err := ssh.NewServerConn(conn, config)
-				if err != nil {
-					return
-				}
-				defer sconn.Close()
-				go ssh.DiscardRequests(reqs)
-				for newChannel := range chans {
-					if newChannel.ChannelType() != "session" {
-						_ = newChannel.Reject(ssh.UnknownChannelType, "only session")
-						continue
-					}
-					channel, requests, err := newChannel.Accept()
-					if err != nil {
-						continue
-					}
-					go func(ch ssh.Channel, reqs <-chan *ssh.Request) {
-						defer ch.Close()
-						for req := range reqs {
-							if req.Type == "exec" {
-								// SSH exec request payload format: uint32 big-endian
-								// command length, followed by command bytes.
-								if len(req.Payload) < 4 {
-									_ = req.Reply(false, nil)
-									continue
-								}
-								cmdLen := int(req.Payload[0])<<24 | int(req.Payload[1])<<16 | int(req.Payload[2])<<8 | int(req.Payload[3])
-								if 4+cmdLen > len(req.Payload) {
-									_ = req.Reply(false, nil)
-									continue
-								}
-								cmdBytes := req.Payload[4 : 4+cmdLen]
-								_ = req.Reply(true, nil)
-
-								// Run the requested command on the test host OS.
-								// Bound to 127.0.0.1; commands come from the test itself.
-								cmd := shellCommand(string(cmdBytes))
-								var stdoutBuf, stderrBuf bytes.Buffer
-								cmd.Stdout = &stdoutBuf
-								cmd.Stderr = &stderrBuf
-								err := cmd.Run()
-								_, _ = ch.Write(stdoutBuf.Bytes())
-								_, _ = ch.Stderr().Write(stderrBuf.Bytes())
-								exitCode := 0
-								if err != nil {
-									if exitErr, ok := err.(*exec.ExitError); ok {
-										exitCode = exitErr.ExitCode()
-									} else {
-										exitCode = 1
-									}
-								}
-								_, _ = ch.SendRequest("exit-status", false, ssh.Marshal(struct{ Code uint32 }{uint32(exitCode)}))
-								return
-							}
-							_ = req.Reply(false, nil)
-						}
-					}(channel, requests)
-				}
-			}(nConn)
-		}
-	}()
-
-	stopFn := func() {
-		_ = listener.Close()
-		close(done)
-	}
-	return listener.Addr().String(), stopFn
-}
-
 func TestExecPasswordAuthSuccess(t *testing.T) {
-	addr, stop := startTestSSHServer(t)
-	defer stop()
-
-	cfg := &types.ServerConfig{
-		ID:   "test",
-		Host: "127.0.0.1",
-		Port: portFromAddr(addr),
-		User: "testuser",
-		Auth: types.AuthConfig{
-			Method:            types.AuthPassword,
-			EncryptedPassword: "testpass", // already-decrypted plaintext (cli layer responsibility)
-		},
-	}
+	srv := startScriptedExecServer(t, scriptedExecServerOpts{})
+	cfg := execConfig(srv.Addr)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
@@ -177,19 +53,8 @@ func TestExecPasswordAuthSuccess(t *testing.T) {
 }
 
 func TestExecExitCodePropagation(t *testing.T) {
-	addr, stop := startTestSSHServer(t)
-	defer stop()
-
-	cfg := &types.ServerConfig{
-		ID:   "test",
-		Host: "127.0.0.1",
-		Port: portFromAddr(addr),
-		User: "testuser",
-		Auth: types.AuthConfig{
-			Method:            types.AuthPassword,
-			EncryptedPassword: "testpass",
-		},
-	}
+	srv := startScriptedExecServer(t, scriptedExecServerOpts{})
+	cfg := execConfig(srv.Addr)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
@@ -203,22 +68,13 @@ func TestExecExitCodePropagation(t *testing.T) {
 	if result.ExitCode != 42 {
 		t.Errorf("ExitCode = %d, want 42 (regression: previously -1 due to wrong type assertion)", result.ExitCode)
 	}
+	assertExecCompleted(t, result.Diagnostics)
 }
 
 func TestExecAuthFailureReturnsError(t *testing.T) {
-	addr, stop := startTestSSHServer(t)
-	defer stop()
-
-	cfg := &types.ServerConfig{
-		ID:   "test",
-		Host: "127.0.0.1",
-		Port: portFromAddr(addr),
-		User: "testuser",
-		Auth: types.AuthConfig{
-			Method:            types.AuthPassword,
-			EncryptedPassword: "wrong-password",
-		},
-	}
+	srv := startScriptedExecServer(t, scriptedExecServerOpts{})
+	cfg := execConfig(srv.Addr)
+	cfg.Auth.EncryptedPassword = "wrong-password"
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
@@ -232,6 +88,10 @@ func TestExecAuthFailureReturnsError(t *testing.T) {
 	}
 	if result.ExitCode != -1 {
 		t.Errorf("ExitCode = %d, want -1 on auth failure", result.ExitCode)
+	}
+	assertDiagnosticsFailure(t, result.Diagnostics)
+	if diag := result.Diagnostics; diag.Stage != "connect" || diag.ErrorKind != types.ErrKindAuthFailed {
+		t.Errorf("diagnostics = %+v, want stage connect and kind %q", diag, types.ErrKindAuthFailed)
 	}
 }
 
@@ -291,14 +151,11 @@ func portFromAddr(addr string) int {
 // ===========================================================================
 
 // scriptedExecServerOpts configures an in-process SSH server whose exec
-// handling is driven by the test. It differs from startTestSSHServer in that
-// the handler owns the channel and decides whether to send an exit status,
-// which is required to reproduce transport failures that are not
-// *ssh.ExitError.
+// handler can omit the exit status to simulate an incomplete session.
 type scriptedExecServerOpts struct {
 	// handle runs once the exec request has been accepted. The server closes
 	// the channel after handle returns. When nil a local shell runs the
-	// command and an exit status is sent (matching startTestSSHServer).
+	// command and an exit status is sent.
 	handle func(ch ssh.Channel, command string)
 	// ignoreKeepAlive leaves keepalive@openssh.com requests unanswered,
 	// simulating a black-holed peer.
@@ -566,15 +423,13 @@ func execWithGuard(t *testing.T, limit time.Duration, fn func() (*types.ExecResu
 	}
 }
 
-// TestExecNoStderrAppend is B2: a transport-level failure (not an
-// *ssh.ExitError) must not append the library's own diagnostic text to
-// result.Stderr. Stderr must contain only what the remote process wrote.
+// A missing exit status is reported as a session failure. Stderr must
+// contain only what the remote process wrote.
 func TestExecNoStderrAppend(t *testing.T) {
 	srv := startScriptedExecServer(t, scriptedExecServerOpts{
 		handle: func(ch ssh.Channel, command string) {
 			_, _ = ch.Stderr().Write([]byte("remote-err-line\n"))
-			// Returning without an exit-status closes the channel and makes
-			// session.Run fail with a non-ExitError (ExitMissingError).
+			// Closing the channel without an exit status makes Wait fail.
 		},
 	})
 
@@ -582,23 +437,28 @@ func TestExecNoStderrAppend(t *testing.T) {
 	defer cancel()
 
 	result, err := execWithGuard(t, 3*time.Second, func() (*types.ExecResult, error) {
-		return Exec(ctx, execConfig(srv.Addr), "report-error", 2*time.Second)
+		return ExecWithOptions(ctx, execConfig(srv.Addr), "report-error", ExecOptions{Timeout: 2 * time.Second})
 	})
-	if err == nil {
-		t.Fatal("expected a transport error when the server closes the channel without an exit status")
-	}
-	var exitErr *ssh.ExitError
-	if errors.As(err, &exitErr) {
-		t.Fatalf("test setup invalid: error is *ssh.ExitError (%v); the no-append contract only covers non-ExitError failures", err)
+	var missing *ssh.ExitMissingError
+	if !errors.As(err, &missing) {
+		t.Fatalf("ExecWithOptions error = %v, want *ssh.ExitMissingError", err)
 	}
 	if result == nil {
 		t.Fatal("result must not be nil")
 	}
-	if got := strings.TrimSpace(result.Stderr); got != "remote-err-line" {
-		t.Fatalf("Stderr = %q, want only the remote stderr %q (library text must not be appended)", result.Stderr, "remote-err-line")
+	if result.ExitCode != -1 || result.Stderr != "remote-err-line\n" {
+		t.Errorf("ExitCode = %d, Stderr = %q; want -1 and only the remote stderr", result.ExitCode, result.Stderr)
 	}
-	if strings.Contains(result.Stderr, "[ssh-skill]") {
-		t.Fatalf("Stderr = %q contains the appended library diagnostic; the caller receives the error separately", result.Stderr)
+	assertDiagnosticsFailure(t, result.Diagnostics)
+	if diag := result.Diagnostics; diag.Stage != "session" || diag.ErrorMessage != err.Error() {
+		t.Errorf("diagnostics = %+v, want stage session and error message %q", diag, err.Error())
+	}
+}
+
+func assertExecCompleted(t *testing.T, diag *types.DiagnosticInfo) {
+	t.Helper()
+	if diag == nil || diag.Stage != "completed" || diag.ErrorKind != "" || diag.ErrorMessage != "" {
+		t.Fatalf("diagnostics = %+v, want stage completed with no error", diag)
 	}
 }
 
@@ -645,9 +505,8 @@ func assertDiagnosticsFailure(t *testing.T, diag *types.DiagnosticInfo) {
 	}
 }
 
-// TestExecAndTransferDiagnostics is B2: every exec and transfer entry point
-// returns a non-nil diagnostic with stage timings on success and with a stage
-// plus typed error kind on failure.
+// Successful exec and transfer results report stage timings. Transfer failures
+// also report the failing stage and error kind.
 func TestExecAndTransferDiagnostics(t *testing.T) {
 	// A command that takes long enough for TotalMs/SessionMs to be positive.
 	delayedOK := func(ch ssh.Channel, command string) {
@@ -655,38 +514,6 @@ func TestExecAndTransferDiagnostics(t *testing.T) {
 		_, _ = ch.Write([]byte("diag-ok\n"))
 		_ = sendExitStatus(ch, 0)
 	}
-
-	t.Run("Exec success", func(t *testing.T) {
-		srv := startScriptedExecServer(t, scriptedExecServerOpts{handle: delayedOK})
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-
-		result, err := execWithGuard(t, 3*time.Second, func() (*types.ExecResult, error) {
-			return Exec(ctx, execConfig(srv.Addr), "ok", 2*time.Second)
-		})
-		if err != nil {
-			t.Fatalf("Exec: %v", err)
-		}
-		assertDiagnosticsSuccess(t, result.Diagnostics)
-	})
-
-	t.Run("Exec failure", func(t *testing.T) {
-		srv := startScriptedExecServer(t, scriptedExecServerOpts{
-			handle: func(ch ssh.Channel, command string) {
-				// Close without exit status: a non-ExitError transport failure.
-			},
-		})
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-
-		result, err := execWithGuard(t, 3*time.Second, func() (*types.ExecResult, error) {
-			return Exec(ctx, execConfig(srv.Addr), "fail", 2*time.Second)
-		})
-		if err == nil {
-			t.Fatal("expected Exec to fail")
-		}
-		assertDiagnosticsFailure(t, result.Diagnostics)
-	})
 
 	t.Run("ExecWithOptions success", func(t *testing.T) {
 		srv := startScriptedExecServer(t, scriptedExecServerOpts{handle: delayedOK})
@@ -705,29 +532,8 @@ func TestExecAndTransferDiagnostics(t *testing.T) {
 		if err != nil {
 			t.Fatalf("ExecWithOptions: %v", err)
 		}
+		assertExecCompleted(t, result.Diagnostics)
 		assertDiagnosticsSuccess(t, result.Diagnostics)
-	})
-
-	t.Run("ExecWithOptions failure", func(t *testing.T) {
-		srv := startScriptedExecServer(t, scriptedExecServerOpts{
-			handle: func(ch ssh.Channel, command string) {},
-		})
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-
-		result, err := execWithGuard(t, 3*time.Second, func() (*types.ExecResult, error) {
-			return ExecWithOptions(ctx, execConfig(srv.Addr), "fail", ExecOptions{
-				Timeout: 2 * time.Second,
-				Connect: ConnectOptions{
-					ConnectTimeout: 2 * time.Second,
-					Retry:          RetryConfig{MaxAttempts: 1},
-				},
-			})
-		})
-		if err == nil {
-			t.Fatal("expected ExecWithOptions to fail")
-		}
-		assertDiagnosticsFailure(t, result.Diagnostics)
 	})
 
 	t.Run("UploadWithOptions success and failure", func(t *testing.T) {
@@ -822,8 +628,8 @@ func TestExecSessionTimeout(t *testing.T) {
 	})
 	elapsed := time.Since(started)
 
-	if err == nil {
-		t.Fatal("expected a timeout error for a hanging remote command")
+	if !errors.Is(err, ErrCommandTimeout) {
+		t.Fatalf("Exec error = %v, want ErrCommandTimeout", err)
 	}
 	if elapsed < 100*time.Millisecond || elapsed > 600*time.Millisecond {
 		t.Fatalf("Exec returned after %s, want the 150ms command timeout to fire within 100..600ms", elapsed)
@@ -914,8 +720,8 @@ func TestExecTimeoutZero(t *testing.T) {
 			return Exec(ctx, execConfig(srv.Addr), "slow-forever", 0)
 		})
 		elapsed := time.Since(started)
-		if err == nil {
-			t.Fatal("expected the caller ctx deadline to abort the zero-timeout exec")
+		if !errors.Is(err, context.DeadlineExceeded) || errors.Is(err, ErrCommandTimeout) {
+			t.Fatalf("Exec error = %v, want the caller's context deadline", err)
 		}
 		if kind, _ := ClassifyError(err); kind != types.ErrKindNetworkTimeout {
 			t.Fatalf("ClassifyError(%v) kind = %q, want %q", err, kind, types.ErrKindNetworkTimeout)

@@ -95,20 +95,6 @@ func TestGenerateRandomKeyLength(t *testing.T) {
 	}
 }
 
-func TestKeyHashValidation(t *testing.T) {
-	key, _ := GenerateRandomKey()
-	hash := HashKey(key)
-
-	if !ValidateKeyHash(key, hash) {
-		t.Error("ValidateKeyHash failed for correct key")
-	}
-
-	wrongKey, _ := GenerateRandomKey()
-	if ValidateKeyHash(wrongKey, hash) {
-		t.Error("ValidateKeyHash passed for wrong key")
-	}
-}
-
 func TestSaveAndLoadVault(t *testing.T) {
 	dir := t.TempDir()
 	vaultPath := filepath.Join(dir, "servers.json.age")

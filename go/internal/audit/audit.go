@@ -50,8 +50,3 @@ func (l *Logger) Log(entry *types.AuditEntry) error {
 
 	return nil
 }
-
-// Path returns the path to the audit log file.
-func (l *Logger) Path() string {
-	return l.path
-}

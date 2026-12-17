@@ -22,6 +22,8 @@
 > Windows cmd 使用带引号的路径：
 > `"%USERPROFILE%\.claude\skills\ssh-skill\bin\ssh-skill-windows-amd64.exe" --version`。
 > WSL 需要 `ssh-skill-linux-amd64`；Windows 安装脚本不会下载它。
+>
+> 当前仓库提供 Windows/Linux/macOS amd64 预编译二进制（含独立 `jumpserver` 网关命令）；本次仅在 Windows 实机运行验证，其他平台未实机运行验证。最小安装仍按下文只下载 `SKILL.md`、launcher 与当前平台二进制；需要源码构建时仍须遵守硬性约束中用户明确同意的前提。
 
 ## 硬性约束
 

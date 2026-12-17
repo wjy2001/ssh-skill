@@ -160,9 +160,11 @@ type memFS struct {
 	// disconnectAfterWrites: close the underlying SSH connection once this
 	// many bytes were written on that connection. -1 disables.
 	disconnectAfterWrites int64
-	// failRename makes posix-rename unsupported and the plain rename fail, so
-	// the upload cannot land the temporary file.
-	failRename bool
+	posixRenameErr        error
+	renameErr             error
+	renameCalls           []string
+	// setup replaces normal subsystem startup in setup failure tests.
+	setup func(*ssh.Request, <-chan *ssh.Request)
 	// statSize overrides the reported size for a path (bypasses the real
 	// in-memory length), simulating a size-verification mismatch.
 	statSize map[string]int64
@@ -181,7 +183,8 @@ type memFS struct {
 	// Remote paths exactly as received by the SFTP handlers. The raw value is
 	// recorded so a Windows host separator leaking into a remote path is
 	// caught even if the protocol layer would normally normalise it.
-	rawPaths []string
+	rawPaths    []string
+	uploadPaths []string
 
 	// Observation counters for packet size and write concurrency.
 	maxWriteLen       int
@@ -376,6 +379,7 @@ func (h *memHandlers) Filewrite(r *sftp.Request) (io.WriterAt, error) {
 	h.fs.recordRaw(r.Filepath)
 	p := normPath(r.Filepath)
 	h.fs.mu.Lock()
+	h.fs.uploadPaths = append(h.fs.uploadPaths, p)
 	h.fs.files[p] = nil
 	h.fs.writeBytes[p] = 0
 	h.fs.ensureDirLocked(path.Dir(p))
@@ -389,8 +393,10 @@ func (h *memHandlers) OpenFile(r *sftp.Request) (sftp.WriterAtReaderAt, error) {
 	h.fs.recordRaw(r.Filepath)
 	p := normPath(r.Filepath)
 	h.fs.mu.Lock()
-	if _, ok := h.fs.files[p]; !ok {
+	h.fs.uploadPaths = append(h.fs.uploadPaths, p)
+	if _, ok := h.fs.files[p]; !ok || r.Pflags().Trunc {
 		h.fs.files[p] = nil
+		h.fs.writeBytes[p] = 0
 	}
 	h.fs.ensureDirLocked(path.Dir(p))
 	h.fs.mu.Unlock()
@@ -412,16 +418,22 @@ func (h *memHandlers) Filecmd(r *sftp.Request) error {
 		fs.mu.Unlock()
 		return nil
 	case "Rename", "PosixRename":
-		if fs.failRename {
-			if r.Method == "PosixRename" {
-				return &sftp.StatusError{Code: uint32(sftp.ErrSSHFxOpUnsupported)}
-			}
-			return &sftp.StatusError{Code: uint32(sftp.ErrSSHFxPermissionDenied)}
-		}
 		from := normPath(r.Filepath)
 		to := normPath(r.Target)
 		fs.mu.Lock()
 		defer fs.mu.Unlock()
+		fs.renameCalls = append(fs.renameCalls, r.Method)
+		if r.Method == "PosixRename" && fs.posixRenameErr != nil {
+			return fs.posixRenameErr
+		}
+		if r.Method == "Rename" {
+			if fs.renameErr != nil {
+				return fs.renameErr
+			}
+			if _, exists := fs.files[to]; exists {
+				return sftp.ErrSSHFxFailure
+			}
+		}
 		data, ok := fs.files[from]
 		if !ok {
 			return &os.PathError{Op: "rename", Path: from, Err: os.ErrNotExist}
@@ -443,6 +455,10 @@ func (h *memHandlers) Filecmd(r *sftp.Request) error {
 		return nil
 	}
 }
+
+// Implement sftp.PosixRenameFileCmder so the request server keeps the extension
+// distinct from a standard Rename request instead of translating it to Rename.
+func (h *memHandlers) PosixRename(r *sftp.Request) error { return h.Filecmd(r) }
 
 func (h *memHandlers) Filelist(r *sftp.Request) (sftp.ListerAt, error) {
 	h.fs.recordRaw(r.Filepath)
@@ -738,6 +754,10 @@ func serveSFTPSession(ch ssh.Channel, reqs <-chan *ssh.Request, handlers *memHan
 	defer ch.Close()
 	for req := range reqs {
 		if req.Type == "subsystem" && len(req.Payload) >= 4 && string(req.Payload[4:]) == "sftp" {
+			if setup := handlers.fs.setup; setup != nil {
+				setup(req, reqs)
+				return
+			}
 			_ = req.Reply(true, nil)
 			srv := sftp.NewRequestServer(ch, sftp.Handlers{
 				FileGet:  handlers,
@@ -962,30 +982,6 @@ func TestSFTPAtomicLandingAndCleanup(t *testing.T) {
 		assertNoBackslashPaths(t, fs)
 	})
 
-	t.Run("upload rename failure preserves remote target", func(t *testing.T) {
-		fs := newMemFS()
-		fs.mkdirAll("/transfer")
-		fs.put("/transfer/out.bin", []byte("remote-old"))
-		// posix-rename is unsupported and the plain rename is denied: the
-		// upload must fail without deleting the existing destination.
-		fs.failRename = true
-		srv := startSFTPTestServer(t, fs)
-
-		local := writeLocalFile(t, t.TempDir(), "out.bin", makePayload(4096))
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer cancel()
-
-		if _, err := transferWithGuard(t, 5*time.Second, func() (*types.FileTransferResult, error) {
-			return UploadWithOptions(ctx, execConfig(srv.Addr), local, "/transfer/out.bin", transferOptions(1), nil)
-		}); err == nil {
-			t.Fatal("expected the upload to fail when neither rename strategy works")
-		}
-		if got, ok := fs.content("/transfer/out.bin"); !ok || string(got) != "remote-old" {
-			t.Fatalf("remote target = %q (ok=%v), want remote-old (a failed rename must not delete it)", got, ok)
-		}
-		assertFSDirNames(t, fs, "/transfer", "out.bin")
-	})
-
 	t.Run("upload success replaces remote target over POSIX path", func(t *testing.T) {
 		fs := newMemFS()
 		fs.mkdirAll("/transfer")
@@ -1010,6 +1006,48 @@ func TestSFTPAtomicLandingAndCleanup(t *testing.T) {
 		assertFSDirNames(t, fs, "/", "transfer")
 		assertNoBackslashPaths(t, fs)
 	})
+}
+
+func TestSFTPUploadRenameFallback(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		posixErr  error
+		renameErr error
+		wantErr   error
+		calls     string
+	}{
+		{"POSIX permission denied does not fall back", sftp.ErrSSHFxPermissionDenied, nil, os.ErrPermission, "PosixRename"},
+		{"unsupported extension falls back", sftp.ErrSSHFxOpUnsupported, nil, nil, "PosixRename Rename"},
+		{"denied fallback preserves target", sftp.ErrSSHFxOpUnsupported, sftp.ErrSSHFxPermissionDenied, os.ErrPermission, "PosixRename Rename"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fs := newMemFS()
+			fs.posixRenameErr, fs.renameErr = tc.posixErr, tc.renameErr
+			wantContent := "new-data"
+			if tc.wantErr != nil {
+				wantContent = "old-data"
+				fs.put("/transfer/out.bin", []byte(wantContent))
+			}
+			srv := startSFTPTestServer(t, fs)
+			local := writeLocalFile(t, t.TempDir(), "out.bin", []byte("new-data"))
+			_, err := transferWithGuard(t, 5*time.Second, func() (*types.FileTransferResult, error) {
+				return UploadWithOptions(context.Background(), execConfig(srv.Addr), local, "/transfer/out.bin", transferOptions(1), nil)
+			})
+			if !errors.Is(err, tc.wantErr) {
+				t.Fatalf("upload error = %v, want %v", err, tc.wantErr)
+			}
+			fs.mu.Lock()
+			calls := strings.Join(fs.renameCalls, " ")
+			fs.mu.Unlock()
+			if calls != tc.calls {
+				t.Fatalf("rename calls = %q, want %q", calls, tc.calls)
+			}
+			if got, ok := fs.content("/transfer/out.bin"); !ok || string(got) != wantContent {
+				t.Fatalf("remote target = %q (exists=%v), want %q", got, ok, wantContent)
+			}
+			assertFSDirNames(t, fs, "/transfer", "out.bin")
+		})
+	}
 }
 
 // TestSFTPSizeVerificationMismatch is B6: when the byte count does not match
@@ -1228,7 +1266,6 @@ func TestSFTPPermanentErrorNoRetry(t *testing.T) {
 // not accumulate one orphan per attempt, and the destination is never clobbered.
 func TestSFTPUploadRetryUsesDeterministicTemp(t *testing.T) {
 	fs := newMemFS()
-	fs.mkdirAll("/transfer")
 	fs.put("/transfer/out.bin", []byte("remote-old"))
 	// Tear the transport down after 8KB on every connection: each attempt
 	// leaves a partial temp file that its doomed connection cannot remove.
@@ -1241,25 +1278,27 @@ func TestSFTPUploadRetryUsesDeterministicTemp(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 
-	opts := TransferOptions{
-		Timeout: 10 * time.Second,
-		Connect: ConnectOptions{
-			ConnectTimeout: 2 * time.Second,
-			Retry:          RetryConfig{MaxAttempts: 3, BaseDelay: 10 * time.Millisecond, MaxDelay: 20 * time.Millisecond},
-		},
-		SFTP: SFTPConfig{MaxConcurrent: 1},
-	}
 	res, err := transferWithGuard(t, 10*time.Second, func() (*types.FileTransferResult, error) {
-		return UploadWithOptions(ctx, execConfig(srv.Addr), local, "/transfer/out.bin", opts, nil)
+		return UploadWithOptions(ctx, execConfig(srv.Addr), local, "/transfer/out.bin", transferOptions(2), nil)
 	})
-	if err == nil {
-		t.Fatalf("expected every attempt to be interrupted by the transport disconnect (got %+v)", res)
+	if err == nil || !strings.HasPrefix(err.Error(), "upload attempt 2/2: ") {
+		t.Fatalf("upload error = %v, want a disconnect on attempt 2/2", err)
 	}
 	if res == nil || res.Diagnostics == nil {
 		t.Fatal("UploadWithOptions must return diagnostics on failure")
 	}
-	if res.Diagnostics.RetryCount != 2 {
-		t.Fatalf("RetryCount = %d, want 2 (three attempts total)", res.Diagnostics.RetryCount)
+	if diag := res.Diagnostics; diag.RetryCount != 1 || diag.Stage != "transfer" || diag.ErrorKind != types.ErrKindNetworkDisconnected {
+		t.Fatalf("diagnostics = %+v, want one retry and a transport disconnect during transfer", diag)
+	}
+	if got := srv.AcceptCount(); got != 2 {
+		t.Fatalf("accepted %d connections, want 2", got)
+	}
+	fs.mu.Lock()
+	opened := append([]string(nil), fs.uploadPaths...)
+	fs.mu.Unlock()
+	tempPath := "/transfer/out.bin" + remoteTempSuffix
+	if len(opened) != 2 || opened[0] != tempPath || opened[1] != tempPath {
+		t.Fatalf("upload paths = %v, want both attempts to open %s", opened, tempPath)
 	}
 
 	// The deterministic temp path is reused by every attempt: at most one
@@ -1301,6 +1340,145 @@ func TestTransferRetryCapsTotalDialAttempts(t *testing.T) {
 	}
 	if got := srv.AcceptCount(); got != 3 {
 		t.Fatalf("server accepted %d connections, want exactly 3 (no nested connect retries)", got)
+	}
+}
+
+func TestTransferSFTPSetupFailure(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		cancel   bool
+		wantErr  string
+		wantKind types.ErrorKind
+	}{
+		{"subsystem rejected", false, "start sftp: ssh: subsystem request failed", types.ErrKindUnknown},
+		{"parent canceled during setup", true, "context canceled", types.ErrKindCanceled},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			fs := newMemFS()
+			closed := make(chan struct{}, 1)
+			fs.setup = func(req *ssh.Request, reqs <-chan *ssh.Request) {
+				if tc.cancel {
+					cancel()
+				} else {
+					_ = req.Reply(false, nil)
+				}
+				// The subsystem handler stays open until the client closes it.
+				for range reqs {
+				}
+				select {
+				case closed <- struct{}{}:
+				default:
+				}
+			}
+			srv := startSFTPTestServer(t, fs)
+			local := filepath.Join(t.TempDir(), "out.bin")
+			res, err := transferWithGuard(t, 5*time.Second, func() (*types.FileTransferResult, error) {
+				return DownloadWithOptions(ctx, execConfig(srv.Addr), "/transfer/out.bin", local, transferOptions(3), nil)
+			})
+			want := "download attempt 1/3: " + tc.wantErr
+			if err == nil || err.Error() != want || (tc.cancel && !errors.Is(err, context.Canceled)) {
+				t.Fatalf("setup error = %v, want %q", err, want)
+			}
+			if res == nil || res.Diagnostics == nil {
+				t.Fatal("download must return diagnostics even when setup fails")
+			}
+			diag := res.Diagnostics
+			if diag.Stage != "transfer" || diag.Timings.SessionMs != 0 || diag.ErrorKind != tc.wantKind || diag.RetryCount != 0 {
+				t.Fatalf("setup diagnostics = %+v, want transfer stage without a session or retry, kind %s", diag, tc.wantKind)
+			}
+			if got := srv.AcceptCount(); got != 1 {
+				t.Fatalf("accepted %d connections, want 1", got)
+			}
+			select {
+			case <-closed:
+			case <-time.After(time.Second):
+				t.Fatal("server did not observe subsystem closure")
+			}
+		})
+	}
+}
+
+type retryWaitContext struct {
+	context.Context
+	firstDial    <-chan struct{}
+	cancel       context.CancelFunc
+	waiting      chan struct{}
+	once         sync.Once
+	checkedError int32
+}
+
+func (c *retryWaitContext) Err() error {
+	select {
+	case <-c.firstDial:
+		// The retry policy checks Err after closing the failed connection and
+		// cleaning up the per-connection timeout context.
+		atomic.StoreInt32(&c.checkedError, 1)
+	default:
+	}
+	return c.Context.Err()
+}
+
+func (c *retryWaitContext) Done() <-chan struct{} {
+	if atomic.LoadInt32(&c.checkedError) != 0 {
+		c.once.Do(func() {
+			close(c.waiting)
+			c.cancel()
+		})
+	}
+	return c.Context.Done()
+}
+
+func TestTransferCanceledDuringRetryDelay(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	var accepts int32
+	firstDial := make(chan struct{})
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			if atomic.AddInt32(&accepts, 1) == 1 {
+				close(firstDial)
+			}
+			_ = conn.Close() // Drop the handshake, a retryable error.
+		}
+	}()
+	parent, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	ctx := &retryWaitContext{Context: parent, firstDial: firstDial, cancel: cancel, waiting: make(chan struct{})}
+	opts := transferOptions(3)
+	opts.Timeout = 0 // The transfer uses the observable context directly.
+	opts.Connect.Retry.BaseDelay = time.Minute
+	local := writeLocalFile(t, t.TempDir(), "out.bin", []byte("payload"))
+	res, err := transferWithGuard(t, 5*time.Second, func() (*types.FileTransferResult, error) {
+		return UploadWithOptions(ctx, execConfig(ln.Addr().String()), local, "/transfer/out.bin", opts, nil)
+	})
+	select {
+	case <-ctx.waiting:
+	default:
+		t.Fatal("did not enter retry delay")
+	}
+	// Cancellation in the wait is reported against the next scheduled attempt,
+	// even though a second dial has not started.
+	if !errors.Is(err, context.Canceled) || err.Error() != "upload attempt 2/3: context canceled" {
+		t.Fatalf("backoff error = %v, want cancellation while waiting for attempt 2", err)
+	}
+	if res == nil || res.Diagnostics == nil {
+		t.Fatal("upload must return diagnostics even when canceled")
+	}
+	diag := res.Diagnostics
+	if diag.Stage != "connect" || diag.Timings.SessionMs != 0 || diag.ErrorKind != types.ErrKindCanceled || diag.RetryCount != 1 {
+		t.Fatalf("backoff diagnostics = %+v, want canceled connect stage with no session and retry count 1", diag)
+	}
+	if got := atomic.LoadInt32(&accepts); got != 1 {
+		t.Fatalf("accepted %d connections, want 1", got)
 	}
 }
 
@@ -1347,8 +1525,8 @@ func TestSFTPUploadStallAborts(t *testing.T) {
 	assertNoBackslashPaths(t, fs)
 }
 
-// TestSFTPProgressSingleFinalTick is B6: the 100% tick fires exactly once and
-// is the last callback, and a retried failure reports the real attempt budget.
+// TestSFTPProgressSingleFinalTick checks that the 100% tick is emitted once,
+// after intermediate callbacks.
 func TestSFTPProgressSingleFinalTick(t *testing.T) {
 	type tick struct {
 		bytes int64
@@ -1411,50 +1589,6 @@ func TestSFTPProgressSingleFinalTick(t *testing.T) {
 		last := ticks[len(ticks)-1]
 		if last.total <= 0 || last.bytes != last.total {
 			t.Fatalf("last progress callback = %+v, want it to be the single 100%% tick", last)
-		}
-		assertNoBackslashPaths(t, fs)
-	})
-
-	t.Run("failure reports real total attempts", func(t *testing.T) {
-		fs := newMemFS()
-		fs.mkdirAll("/transfer")
-		// A real transport failure: the server closes the SSH connection after
-		// 8KB, producing EOF/reset on the client (retryable).
-		fs.disconnectAfterWrites = 8 * 1024
-		srv := startSFTPTestServer(t, fs)
-		local := writeLocalFile(t, t.TempDir(), "big.bin", makePayload(256*1024))
-
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer cancel()
-
-		opts := TransferOptions{
-			Timeout: 5 * time.Second,
-			Connect: ConnectOptions{
-				ConnectTimeout: 2 * time.Second,
-				Retry:          RetryConfig{MaxAttempts: 2, BaseDelay: 10 * time.Millisecond, MaxDelay: 20 * time.Millisecond},
-			},
-			SFTP: SFTPConfig{MaxConcurrent: 1},
-		}
-		res, err := transferWithGuard(t, 5*time.Second, func() (*types.FileTransferResult, error) {
-			return UploadWithOptions(ctx, execConfig(srv.Addr), local, "/transfer/big.bin", opts, nil)
-		})
-		if err == nil {
-			t.Fatal("expected the upload to fail after the transport disconnect")
-		}
-		if !strings.Contains(err.Error(), "attempt 2/2") {
-			t.Fatalf("error = %q, want it to report the real attempt budget \"attempt 2/2\"", err)
-		}
-		if strings.Contains(err.Error(), "attempt 3/3") {
-			t.Fatalf("error = %q contains a hard-coded 3/3 message", err)
-		}
-		if res == nil {
-			t.Fatal("UploadWithOptions must return a non-nil result on failure")
-		}
-		if res.Diagnostics == nil {
-			t.Fatal("Diagnostics must be non-nil on failure")
-		}
-		if res.Diagnostics.RetryCount != 1 {
-			t.Fatalf("Diagnostics.RetryCount = %d, want exactly 1 (one retry after the transport disconnect)", res.Diagnostics.RetryCount)
 		}
 		assertNoBackslashPaths(t, fs)
 	})

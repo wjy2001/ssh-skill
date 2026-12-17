@@ -72,37 +72,22 @@ func (a *App) logAudit(entry *types.AuditEntry, quiet bool) {
 
 // Load initializes the application state: config directory, vault key, vault data.
 func Load() (*App, error) {
-	configDir, err := config.Dir()
+	paths, err := config.Resolve()
 	if err != nil {
 		return nil, fmt.Errorf("resolve config dir: %w", err)
 	}
 
-	keyPath, err := config.VaultKeyPath()
-	if err != nil {
-		return nil, fmt.Errorf("resolve key path: %w", err)
-	}
-
-	vaultKey, err := vault.EnsureKey(keyPath)
+	vaultKey, err := vault.EnsureKey(paths.VaultKey)
 	if err != nil {
 		return nil, fmt.Errorf("ensure vault key: %w", err)
 	}
 
-	vaultPath, err := config.VaultFilePath()
-	if err != nil {
-		return nil, fmt.Errorf("resolve vault path: %w", err)
-	}
-
-	v, err := vault.Load(vaultPath, vaultKey)
+	v, err := vault.Load(paths.Vault, vaultKey)
 	if err != nil {
 		return nil, fmt.Errorf("load vault: %w", err)
 	}
 
-	auditPath, err := config.AuditLogPath()
-	if err != nil {
-		return nil, fmt.Errorf("resolve audit path: %w", err)
-	}
-
-	auditLog, err := audit.NewLogger(auditPath)
+	auditLog, err := audit.NewLogger(paths.AuditLog)
 	if err != nil {
 		return nil, fmt.Errorf("init audit: %w", err)
 	}
@@ -110,9 +95,9 @@ func Load() (*App, error) {
 	return &App{
 		Vault:     v,
 		VaultKey:  vaultKey,
-		VaultPath: vaultPath,
+		VaultPath: paths.Vault,
 		AuditLog:  auditLog,
-		ConfigDir: configDir,
+		ConfigDir: paths.Dir,
 	}, nil
 }
 
@@ -133,6 +118,8 @@ func Run(args []string) error {
 	cmdArgs := args[2:]
 
 	switch cmd {
+	case "jumpserver":
+		return cmdJumpServer(cmdArgs)
 	case "list":
 		return cmdList(cmdArgs)
 	case "add":
@@ -166,6 +153,7 @@ func printUsage() {
 
 Usage:
   ssh-skill list                    List all configured servers
+  ssh-skill jumpserver              Manage gateways and access authorized assets (assets/accounts/test/exec)
   ssh-skill add                     Add a new server configuration
   ssh-skill remove --id <id>        Remove a server configuration
   ssh-skill exec --server <id> --command <cmd>  Execute a command

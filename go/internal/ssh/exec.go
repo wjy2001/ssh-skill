@@ -64,6 +64,16 @@ func ExecWithOptions(ctx context.Context, cfg *types.ServerConfig, command strin
 
 	totalStart := time.Now()
 
+	if cfg != nil && cfg.JumpServer != nil {
+		if err := validateJumpServerCommand(command); err != nil {
+			result.DurationMs = time.Since(totalStart).Milliseconds()
+			result.Diagnostics.Stage = "session"
+			setDiagnosticError(result.Diagnostics, err)
+			result.Diagnostics.Timings.TotalMs = result.DurationMs
+			return result, err
+		}
+	}
+
 	execCtx := ctx
 	if opts.Timeout > 0 {
 		timeoutCtx, cancel := context.WithTimeout(ctx, opts.Timeout)
@@ -83,6 +93,11 @@ func ExecWithOptions(ctx context.Context, cfg *types.ServerConfig, command strin
 		return result, err
 	}
 	defer client.Close()
+
+	if cfg.JumpServer != nil {
+		err := execJumpServerSession(execCtx, ctx, client, command, result, totalStart)
+		return result, err
+	}
 
 	sessionStart := time.Now()
 	guard := newSessionGuard(execCtx, client)

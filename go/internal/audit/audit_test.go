@@ -10,68 +10,21 @@ import (
 	"ssh-skill/internal/types"
 )
 
-func TestLogWritesJSONL(t *testing.T) {
-	dir := t.TempDir()
-	logPath := filepath.Join(dir, "audit.log")
+func TestLogAppendsJSONLInOrder(t *testing.T) {
+	logPath := filepath.Join(t.TempDir(), "audit.log")
 
 	logger, err := NewLogger(logPath)
 	if err != nil {
 		t.Fatalf("NewLogger: %v", err)
 	}
 
-	entry := &types.AuditEntry{
-		Timestamp:  "2026-07-02T15:30:45Z",
-		ServerID:   "prod-web",
-		ServerHost: "10.0.1.100",
-		Command:    "systemctl restart nginx",
-		ExitCode:   0,
-		StdoutLen:  1287,
-		StderrLen:  0,
-		DurationMs: 320,
+	want := []types.AuditEntry{
+		{ServerID: "first", Command: "echo one\necho two", StdoutLen: 8},
+		{ServerID: "second", Action: "test", DurationMs: 320},
 	}
-
-	if err := logger.Log(entry); err != nil {
-		t.Fatalf("Log: %v", err)
-	}
-
-	// Read back and verify.
-	data, err := os.ReadFile(logPath)
-	if err != nil {
-		t.Fatalf("read audit log: %v", err)
-	}
-
-	lines := strings.Split(strings.TrimSpace(string(data)), "\n")
-	if len(lines) != 1 {
-		t.Fatalf("expected 1 line, got %d", len(lines))
-	}
-
-	var parsed types.AuditEntry
-	if err := json.Unmarshal([]byte(lines[0]), &parsed); err != nil {
-		t.Fatalf("parse JSON: %v", err)
-	}
-
-	if parsed.ServerID != entry.ServerID || parsed.Command != entry.Command {
-		t.Fatalf("round-trip mismatch: %+v vs %+v", parsed, entry)
-	}
-}
-
-func TestLogAppendsMultipleEntries(t *testing.T) {
-	dir := t.TempDir()
-	logPath := filepath.Join(dir, "audit.log")
-
-	logger, err := NewLogger(logPath)
-	if err != nil {
-		t.Fatalf("NewLogger: %v", err)
-	}
-
-	for i := 0; i < 3; i++ {
-		entry := &types.AuditEntry{
-			Timestamp: "2026-07-02T15:30:45Z",
-			ServerID:  "test",
-			Command:   "cmd",
-		}
-		if err := logger.Log(entry); err != nil {
-			t.Fatalf("Log entry %d: %v", i, err)
+	for i := range want {
+		if err := logger.Log(&want[i]); err != nil {
+			t.Fatalf("Log entry %d: %v", i+1, err)
 		}
 	}
 
@@ -80,14 +33,18 @@ func TestLogAppendsMultipleEntries(t *testing.T) {
 		t.Fatalf("read audit log: %v", err)
 	}
 
-	lines := strings.Split(strings.TrimSpace(string(data)), "\n")
-	if len(lines) != 3 {
-		t.Fatalf("expected 3 lines, got %d", len(lines))
+	lines := strings.Split(string(data), "\n")
+	if len(lines) != len(want)+1 || lines[len(want)] != "" {
+		t.Fatalf("expected %d newline-terminated JSON lines, got %q", len(want), data)
 	}
 
-	for i, line := range lines {
-		if !json.Valid([]byte(line)) {
-			t.Fatalf("line %d is not valid JSON: %s", i, line)
+	for i, entry := range want {
+		var got types.AuditEntry
+		if err := json.Unmarshal([]byte(lines[i]), &got); err != nil {
+			t.Fatalf("parse line %d: %v", i+1, err)
+		}
+		if got != entry {
+			t.Errorf("line %d: got %+v, want %+v", i+1, got, entry)
 		}
 	}
 }

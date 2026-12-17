@@ -37,58 +37,41 @@ func cmdExec(args []string) error {
 		return fmt.Errorf("invalid --connect-timeout %d: must be >= 0", *connectTimeoutSec)
 	}
 
-	app, err := Load()
+	out := outputOptions{Verbose: *verbose, JSON: *jsonOut}
+	app, cfg, err := prepareRemote(*serverID, out)
 	if err != nil {
 		return err
 	}
 
-	// resolveServer returns a decrypted copy of the vault entry, so ssh.Exec
-	// never sees the still-encrypted password stored in app.Vault.
-	cfg, err := resolveServer(app, *serverID)
-	if err != nil {
-		return reportFailure(os.Stdout, fmt.Errorf("server '%s': %w", *serverID, err), outputOptions{JSON: *jsonOut})
-	}
-
-	result, execErr := ssh.ExecWithOptions(context.Background(), cfg, *command, ssh.ExecOptions{
+	return runExec(app, cfg, *command, ssh.ExecOptions{
 		Timeout: time.Duration(*timeoutSec) * time.Second,
 		Connect: ssh.ConnectOptions{
 			ConnectTimeout: time.Duration(*connectTimeoutSec) * time.Second,
 		},
-	})
+	}, out)
+}
 
-	// Defensive nil check: ssh.ExecWithOptions only returns nil on programmer
-	// error, but an audit entry must still be written.
-	if result == nil {
-		result = &types.ExecResult{
-			ServerID:    cfg.ID,
-			Command:     *command,
-			ExitCode:    -1,
-			Diagnostics: &types.DiagnosticInfo{},
-		}
+func runExec(app *App, cfg *types.ServerConfig, command string, opts ssh.ExecOptions, out outputOptions) error {
+	result, execErr := ssh.ExecWithOptions(context.Background(), cfg, command, opts)
+
+	if out.dynamicTarget {
+		execErr = dynamicFailure(result.Diagnostics, execErr)
 	}
+	entry := execAuditEntry(cfg, result, execErr)
+	if out.dynamicTarget {
+		entry.Command = "[redacted]"
+	}
+	app.logAudit(entry, out.JSON)
 
-	app.logAudit(execAuditEntry(cfg, result, execErr), *jsonOut)
-
-	return reportExec(os.Stdout, os.Stderr, result, execErr, outputOptions{Verbose: *verbose, JSON: *jsonOut})
+	return reportExec(os.Stdout, os.Stderr, result, execErr, out)
 }
 
 // execAuditEntry builds the audit record for a command execution.
 func execAuditEntry(cfg *types.ServerConfig, result *types.ExecResult, execErr error) *types.AuditEntry {
-	entry := &types.AuditEntry{
-		Timestamp:    time.Now().UTC().Format(time.RFC3339),
-		Action:       "exec",
-		ServerID:     result.ServerID,
-		ServerHost:   hostPort(cfg.Host, cfg.Port),
-		Command:      result.Command,
-		ExitCode:     result.ExitCode,
-		StdoutLen:    len(result.Stdout),
-		StderrLen:    len(result.Stderr),
-		DurationMs:   result.DurationMs,
-		ErrorKind:    kindOf(result.Diagnostics, execErr),
-		ErrorMessage: messageOf(result.Diagnostics, execErr),
-	}
-	if result.Diagnostics != nil {
-		entry.RetryCount = result.Diagnostics.RetryCount
-	}
+	entry := remoteAuditEntry("exec", cfg, result.ServerID, result.DurationMs, result.Diagnostics, execErr)
+	entry.Command = result.Command
+	entry.ExitCode = result.ExitCode
+	entry.StdoutLen = len(result.Stdout)
+	entry.StderrLen = len(result.Stderr)
 	return entry
 }

@@ -2,7 +2,7 @@
 title: 快速入门
 description: ssh-skill 的安装、配置和 5 分钟上手教程
 doc_type: tutorial
-last_updated: 2026-12-02
+last_updated: 2026-12-17
 audience: [新用户, 所有开发者]
 ---
 
@@ -80,6 +80,8 @@ cd ssh-skill
 
 二进制已签入仓库，无运行时依赖。仅在重新构建时需要 Go 工具链（1.18+）。预编译二进制只覆盖 amd64；ARM64 需从源码构建（见下文），并直接调用生成的 `ssh-skill-<os>-arm64[.exe]`，`bin/ssh-skill` launcher 只选择 amd64 名称。
 
+当前仓库提供 Windows/Linux/macOS amd64 预编译二进制（含独立 `jumpserver` 网关命令）；本次仅 Windows 实机运行验证，其他平台未实机运行验证。需要时也可在对应平台从源码构建并直接调用生成的 `ssh-skill-<os>-<arch>[.exe]`。
+
 ### 从源码构建（可选）
 
 如需从源码构建（例如修改代码后重新打包）：
@@ -155,8 +157,10 @@ ssh-skill vault init
 ### 2. 添加服务器
 
 ```bash
-# 密码认证
-ssh-skill add --id my-server --name "生产服务器" --host 10.0.0.1 --user root --auth-type password --password <your-password>
+# 密码认证（建议用受保护 stdin 文件或 secret manager 管道；TTY 上省略 --password-stdin 会无回显提示）
+ssh-skill add --id my-server --name "生产服务器" --host 10.0.0.1 --user root --auth-type password --password-stdin < /path/to/my-server.pwd
+
+# 旧 --password <secret> 仍兼容，但密码会进入 argv/历史/ps
 
 # SSH 密钥认证
 ssh-skill add --id dev-box --name "开发机" --host 192.168.1.100 --user dev --auth-type key --key-path ~/.ssh/id_rsa
@@ -184,6 +188,10 @@ ssh-skill exec --server my-server --command "df -h"
 ssh-skill upload --server my-server --local ./app.tar.gz --remote /tmp/app.tar.gz
 ssh-skill download --server my-server --remote /var/log/app.log --local ./app.log
 ```
+
+### 6. JumpServer 网关（可选）
+
+旧单资产模式（`add --jumpserver-asset/--jumpserver-system-user`）保持兼容。独立网关用 `jumpserver add` 配置（可用 `--from-server <旧单资产 ID>` 复制登录凭据；`--api-url` 只在 `add` 指定，供 `accounts` 使用同主机受信 HTTPS v2.28 接口；登录用户须为纯 JumpServer 登录名），用 `jumpserver assets`（名称/IP 子串不区分大小写）和 `jumpserver accounts --asset <完整名称、IP或UUID>` 实时查询（仅返回有 `connect`/`all` 权限的 SSH 账号），再用 `jumpserver test/exec --id <gateway> --asset <完整名称或IP> --user <系统账号>` 动态执行；资产/账号查询结果不落盘，歧义时不猜测；用户已明确指定目标身份时无需反复确认，目标或权限身份不清时先确认，不探测性试登。`--timeout > 0` 包含发现预算，发现单次尝试且最多 30 秒。参数与限制见 [`cli-reference.md`](./cli-reference.md#jumpserver)，安全边界见 [`security.md`](./security.md#独立-jumpserver-网关的动态目标)。
 
 ## 下一步
 

@@ -14,42 +14,28 @@ const (
 	EnvConfigDir = "SSH_SKILL_CONFIG_DIR"
 )
 
-// Dir returns the configuration directory path.
-// Priority: SSH_SKILL_CONFIG_DIR env var > ~/.ssh-skill/
-func Dir() (string, error) {
-	if envDir := os.Getenv(EnvConfigDir); envDir != "" {
-		return envDir, nil
-	}
-	home, err := os.UserHomeDir()
-	if err != nil {
-		return "", err
-	}
-	return filepath.Join(home, DefaultConfigDir), nil
+// Paths holds the configuration directory and the paths derived from it.
+type Paths struct {
+	Dir      string
+	VaultKey string
+	Vault    string
+	AuditLog string
 }
 
-// VaultKeyPath returns the path to the vault encryption key file.
-func VaultKeyPath() (string, error) {
-	dir, err := Dir()
-	if err != nil {
-		return "", err
+// Resolve uses SSH_SKILL_CONFIG_DIR when set and nonempty, otherwise ~/.ssh-skill/.
+func Resolve() (Paths, error) {
+	dir := os.Getenv(EnvConfigDir)
+	if dir == "" {
+		home, err := os.UserHomeDir()
+		if err != nil {
+			return Paths{}, err
+		}
+		dir = filepath.Join(home, DefaultConfigDir)
 	}
-	return filepath.Join(dir, ".vault-key"), nil
-}
-
-// VaultFilePath returns the path to the encrypted server configuration file.
-func VaultFilePath() (string, error) {
-	dir, err := Dir()
-	if err != nil {
-		return "", err
-	}
-	return filepath.Join(dir, "servers.json.age"), nil
-}
-
-// AuditLogPath returns the path to the audit log file.
-func AuditLogPath() (string, error) {
-	dir, err := Dir()
-	if err != nil {
-		return "", err
-	}
-	return filepath.Join(dir, "audit.log"), nil
+	return Paths{
+		Dir:      dir,
+		VaultKey: filepath.Join(dir, ".vault-key"),
+		Vault:    filepath.Join(dir, "servers.json.age"),
+		AuditLog: filepath.Join(dir, "audit.log"),
+	}, nil
 }
